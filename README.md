@@ -255,5 +255,17 @@ StreamForge/
 
 ---
 
+## 📈 Engineering Milestones & Reliability Log
+
+StreamForge is developed with strict adherence to rigorous software engineering and distributed systems reliability standards. Detailed architectural breakdowns, empirical benchmarks, and invariant proofs are cataloged below:
+
+| Milestone | Specification | Focus Areas | Key Achievements |
+|---|---|---|---|
+| **Day 6** | [DAY_6.md](DAY_6.md) | Storage Optimization | Bulk multi-row PostgreSQL upserts, envelope deduplication, 100 EPS live benchmark. |
+| **Day 7** | [DAY_7.md](DAY_7.md) | Telemetry & Observability | Boundary-aware Kafka partition lag tracking, broker watermark queries, and pipeline latency metrics. |
+| **Day 8** | [DAY_8.md](DAY_8.md) | Decoupled Background Telemetry | Monotonic drift-compensating `BackgroundLagObserver`, administrative RPCs, 2.74x throughput gain (190.12 EPS). |
+
+---
+
 ## 📄 License
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
