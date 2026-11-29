@@ -236,17 +236,18 @@ def test_insert_dead_letter_commits_in_independent_transaction():
 
 
 def test_database_exception_during_persistence_propagates_without_false_success():
-    """Scenario 5: Infrastructure errors (OperationalError) bubble up uncaught and trigger ROLLBACK."""
+    """Scenario 5: Infrastructure errors (OperationalError) bubble up uncaught and trigger ROLLBACK across retries."""
     event = _create_sample_ride_requested_event()
     conn = make_connection()
     conn.cursor_mock.execute.side_effect = OperationalError("connection terminated unexpectedly")
     pool = make_mock_pool(conn)
-    repo = PostgresRepository(pool=pool)
+    retry_policy = postgres_module.DatabaseRetryPolicy(sleep_fn=lambda _: None)
+    repo = PostgresRepository(pool=pool, retry_policy=retry_policy)
 
     with pytest.raises(OperationalError, match="connection terminated unexpectedly"):
         repo.persist_event_and_projection(event)
 
-    assert conn.transaction_events == ["BEGIN", "ROLLBACK"]
+    assert conn.transaction_events == ["BEGIN", "ROLLBACK"] * 4
 
 
 def test_dlq_payload_and_reason_bounding():
@@ -495,19 +496,20 @@ def test_persist_events_batch_terminal_conflict_isolated_to_dlq():
 
 
 def test_persist_events_batch_database_failure_rolls_back_entire_batch():
-    """Scenario 4: Unhandled database exception rolls back outer transaction and propagates."""
+    """Scenario 4: Unhandled database exception rolls back outer transaction across retries and propagates."""
     evt = _create_sample_ride_requested_event()
     items = [BatchItem(event=evt, source_partition=0, source_offset=1)]
 
     conn = make_connection()
     conn.cursor_mock.execute.side_effect = OperationalError("Connection lost to PostgreSQL")
     pool = make_mock_pool(conn)
-    repo = PostgresRepository(pool=pool)
+    retry_policy = postgres_module.DatabaseRetryPolicy(sleep_fn=lambda _: None)
+    repo = PostgresRepository(pool=pool, retry_policy=retry_policy)
 
     with pytest.raises(OperationalError, match="Connection lost"):
         repo.persist_events_batch(items)
 
-    assert conn.transaction_events == ["BEGIN", "ROLLBACK"]
+    assert conn.transaction_events == ["BEGIN", "ROLLBACK"] * 4
 
 
 def test_persist_events_batch_empty_items_zero_connection_checkout():

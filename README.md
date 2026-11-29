@@ -264,6 +264,7 @@ StreamForge is developed with strict adherence to rigorous software engineering 
 | **Day 6** | [DAY_6.md](DAY_6.md) | Storage Optimization | Bulk multi-row PostgreSQL upserts, envelope deduplication, 100 EPS live benchmark. |
 | **Day 7** | [DAY_7.md](DAY_7.md) | Telemetry & Observability | Boundary-aware Kafka partition lag tracking, broker watermark queries, and pipeline latency metrics. |
 | **Day 8** | [DAY_8.md](DAY_8.md) | Decoupled Background Telemetry | Monotonic drift-compensating `BackgroundLagObserver`, administrative RPCs, 2.74x throughput gain (190.12 EPS). |
+| **Day 9** | [DAY_9.md](DAY_9.md) | Fault Tolerance & Chaos | Database failure recovery with full jitter, process crash recovery (Scenarios A/B/C), cooperative Kafka rebalance callbacks, and live PostgreSQL outage chaos testing. |
 
 ---
 

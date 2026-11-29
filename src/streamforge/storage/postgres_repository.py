@@ -34,6 +34,7 @@ from streamforge.storage.repository import (
     EventPersistenceResult,
     EventRepository,
 )
+from streamforge.storage.retry import DatabaseRetryPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -148,11 +149,13 @@ class PostgresRepository(EventRepository):
         dsn: Optional[str] = None,
         min_size: Optional[int] = None,
         max_size: Optional[int] = None,
+        retry_policy: Optional[DatabaseRetryPolicy] = None,
     ):
         settings = get_settings()
         self._dsn = dsn or settings.postgres_dsn
         self._min_size = min_size if min_size is not None else settings.postgres_min_connections
         self._max_size = max_size if max_size is not None else settings.postgres_max_connections
+        self._retry_policy = retry_policy or DatabaseRetryPolicy()
 
         if pool is not None:
             self._pool = pool
@@ -166,6 +169,11 @@ class PostgresRepository(EventRepository):
                 open=False,
             )
             self._owns_pool = True
+
+    @property
+    def retry_policy(self) -> DatabaseRetryPolicy:
+        """The database retry policy active for this repository."""
+        return self._retry_policy
 
     def _connection(self):
         """Obtain a pooled connection, lazily opening the pool if not already active."""
@@ -208,7 +216,8 @@ class PostgresRepository(EventRepository):
         source_offset: int = 0,
     ) -> EventPersistenceResult:
         """
-        Atomically persist an event and its derived ride projection in one transaction.
+        Atomically persist an event and its derived ride projection in one transaction,
+        with bounded retries and exponential backoff on transient database failures.
 
         If a terminal state conflict occurs, rolls back the transaction (including
         the tentative processed_events insert) and returns status='conflict'.
@@ -218,6 +227,23 @@ class PostgresRepository(EventRepository):
         if source_partition < 0 or source_offset < 0:
             raise ValueError("Kafka partition and offset must be non-negative.")
 
+        return self._retry_policy.execute(
+            self._persist_event_and_projection_transaction,
+            event=event,
+            ingested_at=ingested_at,
+            source_topic=source_topic,
+            source_partition=source_partition,
+            source_offset=source_offset,
+        )
+
+    def _persist_event_and_projection_transaction(
+        self,
+        event: RideEvent,
+        ingested_at: Optional[datetime] = None,
+        source_topic: str = "streamforge.rides.v1",
+        source_partition: int = 0,
+        source_offset: int = 0,
+    ) -> EventPersistenceResult:
         ingest_time = ingested_at or datetime.now(timezone.utc)
         payload_json = Jsonb(event.payload.model_dump(mode="json"))
 
@@ -302,9 +328,10 @@ class PostgresRepository(EventRepository):
         items: List[BatchItem],
     ) -> BatchPersistenceResult:
         """
-        Atomically persist a batch of events and update their ride projections.
+        Atomically persist a batch of events and update their ride projections,
+        with bounded retries and exponential backoff on transient database failures.
 
-        Uses one pooled database connection and one outer PostgreSQL transaction.
+        Uses one pooled database connection and one outer PostgreSQL transaction per attempt.
         High-performance hybrid batching:
         1. Validates all batch items before issuing database operations.
         2. Deduplicates event IDs within the batch and bulk-inserts new events into
@@ -335,6 +362,12 @@ class PostgresRepository(EventRepository):
             if item.source_partition < 0 or item.source_offset < 0:
                 raise ValueError("Kafka partition and offset must be non-negative.")
 
+        return self._retry_policy.execute(self._persist_events_batch_transaction, items)
+
+    def _persist_events_batch_transaction(
+        self,
+        items: List[BatchItem],
+    ) -> BatchPersistenceResult:
         item_results: List[BatchItemResult] = []
         accepted_count = 0
         duplicate_count = 0
@@ -722,21 +755,25 @@ class PostgresRepository(EventRepository):
         ride_id: Optional[str] = None,
     ) -> str:
         """
-        Persist a quarantined record into dead_letter_events in an independent transaction.
+        Persist a quarantined record into dead_letter_events in an independent transaction,
+        retrying on transient database connection errors.
         """
-        with self._connection() as conn:
-            with conn.transaction():
-                return self._insert_dead_letter_with_conn(
-                    conn=conn,
-                    event_id=event_id,
-                    raw_payload=raw_payload,
-                    error_reason=error_reason,
-                    source_partition=source_partition,
-                    source_offset=source_offset,
-                    source_topic=source_topic,
-                    failure_category=failure_category,
-                    ride_id=ride_id,
-                )
+        def _execute_dlq() -> str:
+            with self._connection() as conn:
+                with conn.transaction():
+                    return self._insert_dead_letter_with_conn(
+                        conn=conn,
+                        event_id=event_id,
+                        raw_payload=raw_payload,
+                        error_reason=error_reason,
+                        source_partition=source_partition,
+                        source_offset=source_offset,
+                        source_topic=source_topic,
+                        failure_category=failure_category,
+                        ride_id=ride_id,
+                    )
+
+        return self._retry_policy.execute(_execute_dlq)
 
     def increment_counter(self, counter_name: str, delta: int = 1) -> int:
         """Atomically increment a persistent pipeline counter."""

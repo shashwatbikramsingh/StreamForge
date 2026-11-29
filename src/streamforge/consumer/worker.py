@@ -15,7 +15,7 @@ Core invariants:
 import logging
 import time
 from dataclasses import dataclass
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, List, Tuple, Set
 from streamforge.config.settings import Settings, get_settings
 from streamforge.events.deserializer import deserialize_kafka_value
 from streamforge.processor.engine import (
@@ -32,6 +32,43 @@ try:
     CONFLUENT_KAFKA_AVAILABLE = True
 except ImportError:
     CONFLUENT_KAFKA_AVAILABLE = False
+
+
+def _is_kafka_eof_error(err: Any) -> bool:
+    """Return True if the Kafka message error indicates EOF (end of partition)."""
+    if err is None:
+        return False
+    if getattr(err, "is_eof", False):
+        return True
+    if hasattr(err, "code") and callable(err.code):
+        eof_code = (
+            getattr(confluent_kafka.KafkaError, "_PARTITION_EOF", -191)
+            if (CONFLUENT_KAFKA_AVAILABLE and hasattr(confluent_kafka, "KafkaError"))
+            else -191
+        )
+        return err.code() == eof_code
+    return False
+
+
+def _is_kafka_discovery_error(err: Any) -> bool:
+    """Return True if the Kafka error is a transient topic/partition discovery status."""
+    if err is None:
+        return False
+    if hasattr(err, "code") and callable(err.code):
+        err_code = err.code()
+        ignorable_discovery_codes = {
+            getattr(confluent_kafka.KafkaError, "UNKNOWN_TOPIC_OR_PART", 3)
+            if (CONFLUENT_KAFKA_AVAILABLE and hasattr(confluent_kafka, "KafkaError"))
+            else 3,
+            getattr(confluent_kafka.KafkaError, "_UNKNOWN_TOPIC", -188)
+            if (CONFLUENT_KAFKA_AVAILABLE and hasattr(confluent_kafka, "KafkaError"))
+            else -188,
+            getattr(confluent_kafka.KafkaError, "_UNKNOWN_PARTITION", -190)
+            if (CONFLUENT_KAFKA_AVAILABLE and hasattr(confluent_kafka, "KafkaError"))
+            else -190,
+        }
+        return err_code in ignorable_discovery_codes
+    return False
 
 
 @dataclass(frozen=True)
@@ -105,6 +142,7 @@ class StreamConsumerWorker:
         self.messages_committed = 0
 
         self.committed_offsets: Dict[str, int] = {}  # key: f"{topic}:{partition}" -> offset
+        self.assigned_partitions: Set[Tuple[str, int]] = set()
         self._in_memory_queue: List[MockMessage] = []
         self._consumer = None
 
@@ -129,17 +167,19 @@ class StreamConsumerWorker:
                     "Automatic Kafka offset commits must remain disabled."
                 )
 
-            # These settings protect our at-least-once delivery guarantee.
+            # These settings protect our at-least-once delivery guarantee and cooperative rebalancing.
             protected_config = {
                 "enable.auto.commit": False,
                 "enable.auto.offset.store": False,
+                "partition.assignment.strategy": "cooperative-sticky",
+                "group.protocol": "classic",
             }
 
             overrides = consumer_config or {}
 
-            # Reject attempts to weaken our delivery guarantees.
+            # Reject attempts to weaken our delivery guarantees or assignment strategy.
             for key, required_value in protected_config.items():
-                if key in overrides and overrides[key] is not required_value:
+                if key in overrides and overrides[key] != required_value:
                     raise ValueError(
                         f"Unsafe consumer configuration override: '{key}' must be {required_value}, "
                         f"got {overrides[key]}."
@@ -151,6 +191,8 @@ class StreamConsumerWorker:
                 "auto.offset.reset": "earliest",
                 "enable.auto.commit": False,
                 "enable.auto.offset.store": False,
+                "partition.assignment.strategy": "cooperative-sticky",
+                "group.protocol": "classic",
             }
             if consumer_config:
                 base_config.update(consumer_config)
@@ -159,7 +201,12 @@ class StreamConsumerWorker:
 
             try:
                 self._consumer = confluent_kafka.Consumer(base_config)
-                self._consumer.subscribe([self.topic])
+                self._consumer.subscribe(
+                    [self.topic],
+                    on_assign=self._on_partitions_assigned,
+                    on_revoke=self._on_partitions_revoked,
+                    on_lost=self._on_partitions_lost,
+                )
                 self.is_running = True
             except Exception as e:
                 logger.error("Failed to initialize confluent_kafka.Consumer: %s", e)
@@ -184,6 +231,94 @@ class StreamConsumerWorker:
             error=error,
         )
         self._in_memory_queue.append(msg)
+
+    # -------------------------------------------------------------------------
+    # Cooperative Rebalance Callbacks (Milestone 3)
+    # -------------------------------------------------------------------------
+
+    def _on_partitions_assigned(self, consumer: Any, partitions: List[Any]) -> None:
+        """
+        Handle incremental partition assignment under cooperative-sticky protocol.
+        Adds assigned partitions without clearing existing assignments.
+        """
+        logger.info(
+            "Cooperative partition assignment received for %d partitions: %s",
+            len(partitions),
+            [(getattr(p, "topic", self.topic), getattr(p, "partition", p)) for p in partitions],
+        )
+        try:
+            if not hasattr(consumer, "incremental_assign") or not callable(consumer.incremental_assign):
+                raise RuntimeError(
+                    "Consumer instance does not support required incremental_assign API for cooperative rebalancing."
+                )
+            consumer.incremental_assign(partitions)
+
+            self.assigned_partitions.update(
+                (getattr(p, "topic", self.topic), getattr(p, "partition", p))
+                for p in partitions
+            )
+        except Exception as e:
+            self._halted = True
+            self._halt_reason = f"Fatal error during incremental partition assignment: {e}"
+            logger.error(self._halt_reason, exc_info=True)
+            raise
+
+    def _on_partitions_revoked(self, consumer: Any, partitions: List[Any]) -> None:
+        """
+        Handle incremental partition revocation under cooperative-sticky protocol.
+        Removes only the revoked partitions from assigned_partitions.
+        """
+        revoked = {
+            (getattr(p, "topic", self.topic), getattr(p, "partition", p))
+            for p in partitions
+        }
+        logger.info(
+            "Cooperative partition revocation received for %d partitions: %s",
+            len(partitions),
+            sorted(list(revoked)),
+        )
+        # Update local tracking before calling librdkafka so worker does not retain stale ownership
+        # even if incremental_unassign raises an exception.
+        self.assigned_partitions.difference_update(revoked)
+        try:
+            if not hasattr(consumer, "incremental_unassign") or not callable(consumer.incremental_unassign):
+                raise RuntimeError(
+                    "Consumer instance does not support required incremental_unassign API for cooperative rebalancing."
+                )
+            consumer.incremental_unassign(partitions)
+        except Exception as e:
+            self._halted = True
+            self._halt_reason = f"Fatal error during incremental partition unassignment: {e}"
+            logger.error(self._halt_reason, exc_info=True)
+            raise
+
+    def _on_partitions_lost(self, consumer: Any, partitions: List[Any]) -> None:
+        """
+        Handle abnormal loss of partition ownership (e.g. heartbeat/session timeout).
+        CRITICAL: Never commit offsets in on_lost, as partitions may already be owned
+        and advanced by another consumer.
+        """
+        lost = {
+            (getattr(p, "topic", self.topic), getattr(p, "partition", p))
+            for p in partitions
+        }
+        logger.warning(
+            "Lost ownership of %d Kafka partitions (rebalance/timeout): %s",
+            len(partitions),
+            sorted(list(lost)),
+        )
+        self.assigned_partitions.difference_update(lost)
+        try:
+            if not hasattr(consumer, "incremental_unassign") or not callable(consumer.incremental_unassign):
+                raise RuntimeError(
+                    "Consumer instance does not support required incremental_unassign API for cooperative rebalancing."
+                )
+            consumer.incremental_unassign(partitions)
+        except Exception as e:
+            self._halted = True
+            self._halt_reason = f"Fatal error during incremental partition unassignment on lost partitions: {e}"
+            logger.error(self._halt_reason, exc_info=True)
+            raise
 
     def poll_and_process(
         self,
@@ -234,20 +369,19 @@ class StreamConsumerWorker:
         # Check for Kafka-level delivery errors
         if msg.error() is not None:
             err = msg.error()
-            is_eof = False
-            if hasattr(err, "code") and callable(err.code):
-                eof_code = getattr(confluent_kafka.KafkaError, "_PARTITION_EOF", -191) if (CONFLUENT_KAFKA_AVAILABLE and hasattr(confluent_kafka, "KafkaError")) else -191
-                if err.code() == eof_code:
-                    is_eof = True
-            elif getattr(err, "is_eof", False):
-                is_eof = True
-
-            if is_eof:
+            if _is_kafka_eof_error(err):
                 logger.debug(
                     "Reached end of partition: %s [%s] @ offset %s",
                     msg.topic(),
                     msg.partition(),
                     msg.offset(),
+                )
+                return None
+
+            if _is_kafka_discovery_error(err):
+                logger.debug(
+                    "Transient Kafka topic/partition discovery status: %s",
+                    err,
                 )
                 return None
 
@@ -383,20 +517,19 @@ class StreamConsumerWorker:
         for msg in raw_msgs:
             if msg.error() is not None:
                 err = msg.error()
-                is_eof = False
-                if hasattr(err, "code") and callable(err.code):
-                    eof_code = getattr(confluent_kafka.KafkaError, "_PARTITION_EOF", -191) if (CONFLUENT_KAFKA_AVAILABLE and hasattr(confluent_kafka, "KafkaError")) else -191
-                    if err.code() == eof_code:
-                        is_eof = True
-                elif getattr(err, "is_eof", False):
-                    is_eof = True
-
-                if is_eof:
+                if _is_kafka_eof_error(err):
                     logger.debug(
                         "Reached end of partition: %s [%s] @ offset %s",
                         msg.topic(),
                         msg.partition(),
                         msg.offset(),
+                    )
+                    continue
+
+                if _is_kafka_discovery_error(err):
+                    logger.debug(
+                        "Transient Kafka topic/partition discovery status in batch: %s",
+                        err,
                     )
                     continue
 
@@ -512,6 +645,14 @@ class StreamConsumerWorker:
         partition = msg.partition()
         offset = msg.offset()
 
+        # Guard: Fail-closed ownership check. Must hold partition ownership to commit offset.
+        tp_key = (topic, partition)
+        if not self.dry_run and tp_key not in self.assigned_partitions:
+            raise RuntimeError(
+                f"Cannot commit offset for unassigned partition: {tp_key}. "
+                f"Current assigned partitions: {sorted(list(self.assigned_partitions))}"
+            )
+
         topic_partition_key = f"{topic}:{partition}"
 
         # Explicit simulation mode.
@@ -573,6 +714,15 @@ class StreamConsumerWorker:
 
         target_offsets: Dict of (topic, partition) -> next_offset (last_offset + 1)
         """
+        # Guard: Fail-closed ownership check. Must hold partition ownership to commit batch offsets.
+        if not self.dry_run:
+            unassigned = [key for key in target_offsets.keys() if key not in self.assigned_partitions]
+            if unassigned:
+                raise RuntimeError(
+                    f"Cannot commit batch offsets for unassigned/revoked partitions: {unassigned}. "
+                    f"Current assigned partitions: {sorted(list(self.assigned_partitions))}"
+                )
+
         if self.dry_run:
             for (topic, partition), next_offset in target_offsets.items():
                 self.committed_offsets[f"{topic}:{partition}"] = next_offset
@@ -623,6 +773,7 @@ class StreamConsumerWorker:
     def close(self):
         """Close the Kafka consumer cleanly."""
         self.is_running = False
+        self.assigned_partitions.clear()
         if not self.dry_run and self._consumer:
             try:
                 self._consumer.close()

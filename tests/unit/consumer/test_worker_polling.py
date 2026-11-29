@@ -82,8 +82,22 @@ class MockKafkaConsumer:
         self.commit_error = commit_error
         self.subscribed_topics = []
 
-    def subscribe(self, topics):
-        self.subscribed_topics = topics
+    def subscribe(self, topics, on_assign=None, on_revoke=None, on_lost=None, **kwargs):
+        self.subscribed_topics = list(topics)
+        if on_assign is not None:
+            # Assign standard test partitions 0, 1, 2 so fail-closed ownership check passes
+            dummy_parts = [
+                SimpleNamespace(topic=t, partition=p)
+                for t in topics
+                for p in [0, 1, 2]
+            ]
+            on_assign(self, dummy_parts)
+
+    def incremental_assign(self, partitions):
+        pass
+
+    def incremental_unassign(self, partitions):
+        pass
 
     def poll(self, timeout=1.0):
         if self.poll_messages:
@@ -197,6 +211,20 @@ def test_kafka_message_error_surfaced_as_runtime_error():
         worker.poll_and_process()
 
     assert len(processor.calls) == 0
+
+
+def test_kafka_discovery_error_ignored_without_halting():
+    """Test 5b: Transient broker topic/partition discovery errors are ignored without raising."""
+    for code, name in [(3, "UNKNOWN_TOPIC_OR_PART"), (-188, "_UNKNOWN_TOPIC"), (-190, "_UNKNOWN_PARTITION")]:
+        broker_error = DummyKafkaError(message=f"Subscribed topic not available: {name}", code=code)
+        processor = RecordingProcessor()
+        worker = StreamConsumerWorker(processor=processor, dry_run=True)
+        worker.inject_mock_message(b"", error=broker_error)
+
+        result = worker.poll_and_process()
+        assert result is None, f"Expected None for discovery error {name}, got {result}"
+        assert len(processor.calls) == 0
+        assert not worker._halted, f"Worker unexpectedly halted for discovery error {name}"
 
 
 def test_valid_message_deserialized_and_passed_to_processor():
