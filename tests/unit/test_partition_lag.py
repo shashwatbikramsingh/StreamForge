@@ -339,3 +339,32 @@ def test_calculate_interval_intersection_empty_and_inverted_intervals():
     assert calculate_interval_intersection(16.0, 14.0, 10.0, 20.0) == 0.0
     # Inverted window bounds [20.0, 10.0]
     assert calculate_interval_intersection(12.0, 15.0, 20.0, 10.0) == 0.0
+
+
+def test_benchmark_decoupled_lag_telemetry_integration():
+    """Verifies that BackgroundLagObserver intervals integrate cleanly with benchmark overhead calculations."""
+    from streamforge.telemetry import BackgroundLagObserver
+
+    obs = BackgroundLagObserver(
+        bootstrap_servers="localhost:9092",
+        topic="rides",
+        group_id="grp",
+        partitions=2,
+        admin_client=MagicMock(),
+    )
+    # Simulate recorded intervals and durations
+    obs._sampling_intervals = [(10.0, 10.02), (11.0, 11.02), (12.0, 12.02)]
+    obs._sampling_durations_ms = [20.0, 20.0, 20.0]
+    obs._samples = 3
+
+    summary = obs.get_summary()
+    assert summary["samples"] == 3
+    assert summary["total_sampling_overhead_seconds"] == 0.06
+    assert summary["mean_sample_duration_ms"] == 20.0
+
+    in_window = calculate_total_in_window_overhead(
+        obs.sampling_intervals,
+        window_start=10.5,
+        window_end=12.5,
+    )
+    assert in_window == 0.04

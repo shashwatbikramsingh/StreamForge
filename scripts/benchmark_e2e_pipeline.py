@@ -25,6 +25,7 @@ from streamforge.processor.engine import StreamProcessor
 from streamforge.producer.generator import RideEventGenerator
 from streamforge.producer.publisher import EventPublisher
 from streamforge.storage.postgres_repository import PostgresRepository
+from streamforge.telemetry import BackgroundLagObserver
 
 logger = logging.getLogger("streamforge.benchmark")
 
@@ -195,11 +196,14 @@ def run_benchmark(
     drain_timeout_seconds: float = 180.0,
     batch_size: int = 50,
     batch_timeout_ms: float = 100.0,
+    lag_interval_seconds: float = 1.0,
 ) -> Dict[str, Any]:
     if event_count <= 0 or event_count % 4 != 0:
         raise ValueError("event_count must be positive and divisible by 4 (4 events per ride lifecycle)")
     if target_rate <= 0:
         raise ValueError("target_rate must be positive")
+    if lag_interval_seconds <= 0:
+        raise ValueError("lag_interval_seconds must be positive")
 
     settings = get_settings()
     admin = AdminClient({"bootstrap.servers": settings.kafka_bootstrap_servers})
@@ -221,21 +225,23 @@ def run_benchmark(
             break
         time.sleep(0.1)
 
+    # 2. Initialize and start decoupled out-of-band partition lag observer
+    lag_observer = BackgroundLagObserver(
+        bootstrap_servers=settings.kafka_bootstrap_servers,
+        topic=topic,
+        group_id=group_id,
+        partitions=partitions,
+        interval_seconds=lag_interval_seconds,
+        request_timeout_seconds=5.0,
+    )
+    lag_observer.start()
+
     publisher: Optional[EventPublisher] = None
     producer_done = threading.Event()
     stop_consumer = threading.Event()
     consumer_started_at: List[float] = []
     consumer_metrics: Dict[str, Any] = {}
     consumer_status = {"processed": 0}
-    lag_sampling_durations_ms: List[float] = []
-    lag_sampling_intervals: List[Tuple[float, float]] = []
-    lag_observability: Dict[str, Any] = {
-        "samples": 0,
-        "post_batch_samples": 0,
-        "peak_by_partition": {},
-        "sampling_durations_ms": lag_sampling_durations_ms,
-        "sampling_intervals": lag_sampling_intervals,
-    }
     consumer_thread_errors: List[Exception] = []
     lag_snapshot_errors: List[Exception] = []
     persisted_by_id: Dict[str, Any] = {}
@@ -299,69 +305,12 @@ def run_benchmark(
 
                     if worker.last_stage_timing is not None:
                         stage_timings.append(worker.last_stage_timing)
-
-                    # Sample broker-level lag from the consumer's owning thread.
-                    t_lag_sample_start = time.perf_counter()
-                    lag_snapshot = query_partition_lag(
-                        consumer=worker._consumer,
-                        topic=topic,
-                        partition_count=partitions,
-                    )
-                    t_lag_sample_end = time.perf_counter()
-                    lag_sampling_durations_ms.append(
-                        (t_lag_sample_end - t_lag_sample_start) * 1000.0
-                    )
-                    lag_sampling_intervals.append((t_lag_sample_start, t_lag_sample_end))
-                    lag_observability["samples"] += 1
-                    lag_observability["post_batch_samples"] += 1
-                    for partition, partition_data in lag_snapshot["by_partition"].items():
-                        partition_key = str(partition)
-                        observed_lag = partition_data["lag"]
-                        previous_peak = lag_observability["peak_by_partition"].get(
-                            partition_key, 0
-                        )
-                        lag_observability["peak_by_partition"][partition_key] = max(
-                            previous_peak,
-                            observed_lag,
-                        )
                 elif producer_done.is_set():
                     time.sleep(0.005)
         except Exception as exc:
             consumer_thread_errors.append(exc)
             logger.exception("Consumer benchmark thread failed")
         finally:
-            # Capture final broker lag before closing the consumer.
-            # This must execute on the consumer's owning thread.
-            try:
-                t_final_snap_start = time.perf_counter()
-                lag_observability["final_snapshot"] = query_partition_lag(
-                    consumer=worker._consumer,
-                    topic=topic,
-                    partition_count=partitions,
-                )
-                t_final_snap_end = time.perf_counter()
-                lag_sampling_durations_ms.append(
-                    (t_final_snap_end - t_final_snap_start) * 1000.0
-                )
-                lag_sampling_intervals.append((t_final_snap_start, t_final_snap_end))
-                lag_observability["samples"] += 1
-                # Include the final observation in the peak calculation.
-                for partition, partition_data in (
-                    lag_observability["final_snapshot"]["by_partition"].items()
-                ):
-                    partition_key = str(partition)
-                    observed_lag = partition_data["lag"]
-                    previous_peak = lag_observability["peak_by_partition"].get(
-                        partition_key, 0
-                    )
-                    lag_observability["peak_by_partition"][partition_key] = max(
-                        previous_peak,
-                        observed_lag,
-                    )
-            except Exception as exc:
-                lag_snapshot_errors.append(exc)
-                logger.exception("Final Kafka lag snapshot failed")
-
             consumer_stage_timings = list(stage_timings)
             consumer_metrics = {
                 "processed": processed,
@@ -446,18 +395,30 @@ def run_benchmark(
         stop_consumer.set()
         consumer_thread.join(timeout=10.0)
         if consumer_thread.is_alive():
-            raise TimeoutError(
-                "Consumer benchmark thread did not stop within 10 seconds"
+            raise RuntimeError(
+                "Consumer worker failed to terminate within timeout"
             )
         if consumer_thread_errors:
             raise RuntimeError(
                 "Consumer benchmark thread failed"
             ) from consumer_thread_errors[0]
+
+        # Stop decoupled background lag observer before final snapshot
+        lag_observer.stop(timeout=5.0)
+
+        # Capture final broker lag out-of-band via AdminClient
+        try:
+            final_lag = lag_observer.take_final_snapshot(timeout=5.0)
+        except Exception as exc:
+            lag_snapshot_errors.append(exc)
+            logger.exception("Final Kafka lag snapshot failed")
+        finally:
+            lag_observer.close()
+
         if lag_snapshot_errors:
             raise RuntimeError(
                 "Failed to capture final Kafka partition lag"
             ) from lag_snapshot_errors[0]
-        final_lag = lag_observability.get("final_snapshot")
         if final_lag is None:
             raise RuntimeError(
                 "Benchmark completed without a final Kafka lag snapshot"
@@ -531,7 +492,8 @@ def run_benchmark(
             last_commit - (producer_done_at if producer_done_at is not None else last_commit),
         )
 
-        lag_summary = summarize_lag_sampling(lag_sampling_durations_ms)
+        lag_summary = lag_observer.get_summary()
+        lag_sampling_intervals = lag_observer.sampling_intervals
         in_window_telemetry_seconds = calculate_total_in_window_overhead(
             lag_sampling_intervals,
             window_start=consumer_start,
@@ -573,23 +535,20 @@ def run_benchmark(
             },
             "lag": {
                 "measurement": (
-                    "Broker-level partition lag calculated as "
-                    "max(0, highwater - effective committed offset)"
+                    "Decoupled out-of-band partition lag calculated via dedicated AdminClient "
+                    "as max(0, highwater - effective committed offset)"
                 ),
                 "samples": lag_summary["samples"],
-                "post_batch_samples": lag_observability.get("post_batch_samples", 0),
-                "peak_by_partition": (
-                    lag_observability["peak_by_partition"]
-                ),
+                "skipped_samples": lag_summary["skipped_samples"],
+                "failed_samples": lag_summary["failed_samples"],
+                "sampling_interval_seconds": lag_interval_seconds,
+                "peak_by_partition": lag_summary["peak_by_partition"],
                 "total_sampling_overhead_seconds": lag_summary["total_sampling_overhead_seconds"],
                 "mean_sample_duration_ms": lag_summary["mean_sample_duration_ms"],
+                "in_window_sampling_overhead_seconds": in_window_telemetry_seconds,
                 "post_commit_sampling_overhead_seconds": post_commit_telemetry_seconds,
-                "final_snapshot": (
-                    lag_observability["final_snapshot"]
-                ),
-                "final_total_lag": (
-                    lag_observability["final_snapshot"]["total_lag"]
-                ),
+                "final_snapshot": final_lag,
+                "final_total_lag": total_final_lag,
                 "zero_residual_lag_verified": True,
             },
             "postgres": {
@@ -640,12 +599,14 @@ def run_benchmark(
                     sum(t.total_processing_ms for t in consumer_stage_timings) / 1000.0, 3
                 ),
                 "in_window_instrumentation_overhead_seconds": in_window_telemetry_seconds,
+                "instrumentation_decoupled": True,
             },
         }
     finally:
         producer_done.set()
         stop_consumer.set()
         consumer_thread.join(timeout=5.0)
+        lag_observer.close()
         if publisher is not None:
             try:
                 publisher.flush(timeout_seconds=5.0)
@@ -664,6 +625,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=50, help="Consumer micro-batch size (default: 50)")
     parser.add_argument("--batch-timeout-ms", type=float, default=100.0, help="Consumer micro-batch timeout in ms (default: 100.0)")
     parser.add_argument("--drain-timeout", type=float, default=180.0, help="Consumer drain timeout in seconds (default: 180)")
+    parser.add_argument("--lag-interval", type=float, default=1.0, help="Background lag sampling interval in seconds (default: 1.0)")
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     return parser.parse_args()
 
@@ -683,6 +645,7 @@ def main() -> int:
             drain_timeout_seconds=args.drain_timeout,
             batch_size=args.batch_size,
             batch_timeout_ms=args.batch_timeout_ms,
+            lag_interval_seconds=args.lag_interval,
         )
     except Exception as exc:
         logger.exception("BENCHMARK FAILED: %s", exc)
