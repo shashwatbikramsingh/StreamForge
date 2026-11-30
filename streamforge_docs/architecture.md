@@ -46,7 +46,11 @@ Reads records, decodes and validates the envelope, applies deterministic normali
 Stores immutable accepted event records and, where required, derived ride state/aggregates. Use migrations (e.g. Alembic) as the only schema-change mechanism. Enforce uniqueness in the database, not only in Python.
 
 ### FastAPI (`src/streamforge/api`)
-Provides read-only health and analytics endpoints for the dashboard. It must not become a second ingestion route in the MVP. Validate query parameters, use bounded pagination/time windows, and return stable response schemas.
+Provides high-performance, read-only analytics and orchestration health endpoints for dashboard and telemetry clients. It must not become a second ingestion route in the MVP. Key architectural guarantees:
+- **Engine-Enforced Read-Only Transactions:** Enforces `psycopg.errors.ReadOnlySqlTransaction` at the PostgreSQL engine level (`conn.read_only = True`) across all analytical queries, preventing accidental or malicious mutations.
+- **Threadpool Execution:** Handlers are defined as synchronous `def` functions, automatically offloaded by FastAPI to AnyIO worker threadpools, ensuring the asyncio event loop is never blocked by database pooling.
+- **Centralized Time-Boundary Validation:** Enforces UTC normalization and strict `from < to` half-open interval boundaries across all queries.
+- **Error Sanitization:** Leaks zero database credentials, connection strings, or internal traces to clients.
 
 ### Streamlit (`src/streamforge/dashboard`)
 Presents operational analytics by calling the API. It contains no business-critical event processing. Use bounded refresh intervals and caching carefully; show data freshness and errors clearly.

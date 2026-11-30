@@ -4,7 +4,7 @@ Specification: streamforge_docs/architecture.md, RULES.md, and ADR 0001
 """
 
 import os
-from typing import Optional
+from typing import Optional, List
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -35,6 +35,10 @@ class Settings(BaseModel):
     # FastAPI Read API Configuration
     api_host: str = Field(default="0.0.0.0")
     api_port: int = Field(default=8000, ge=1024, le=65535)
+    api_cors_origins: str = Field(
+        default="http://localhost:5173,http://localhost:4173,http://localhost:3000",
+        description="Comma-separated list of allowed CORS origins",
+    )
 
     # Event Producer Configuration
     producer_target_rate_eps: int = Field(default=50, ge=1, le=100000, description="Target synthetic events per second")
@@ -51,6 +55,13 @@ class Settings(BaseModel):
     def postgres_dsn(self) -> str:
         """Construct PostgreSQL connection string."""
         return f"postgresql://{self.postgres_user}:{self.postgres_password}@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
+
+    @property
+    def cors_origins_list(self) -> List[str]:
+        """Parsed list of allowed CORS origins, stripped of whitespace."""
+        if not self.api_cors_origins:
+            return []
+        return [o.strip() for o in self.api_cors_origins.split(",") if o.strip()]
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -69,6 +80,10 @@ class Settings(BaseModel):
             postgres_password=os.getenv("POSTGRES_PASSWORD", "postgres"),
             api_host=os.getenv("API_HOST", "0.0.0.0"),
             api_port=int(os.getenv("API_PORT", "8000")),
+            api_cors_origins=os.getenv(
+                "CORS_ORIGINS",
+                os.getenv("API_CORS_ORIGINS", "http://localhost:5173,http://localhost:4173,http://localhost:3000"),
+            ),
             producer_target_rate_eps=int(os.getenv("PRODUCER_TARGET_RATE_EPS", "50")),
         )
 

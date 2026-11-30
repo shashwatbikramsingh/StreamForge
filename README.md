@@ -132,6 +132,36 @@ Open interactive Swagger API documentation at [http://localhost:8000/docs](http:
 
 ---
 
+### Option 3B: Native StreamForge Analytics API (`src/streamforge/api`)
+
+The production analytics layer with engine-enforced read-only PostgreSQL protection, non-blocking AnyIO threadpool execution, and centralized interval validation:
+
+```bash
+# Activate your project virtual environment
+.\.venv\Scripts\activate  # On Linux/macOS: source .venv/bin/activate
+
+# Launch the Analytics API factory
+python -m uvicorn streamforge.api.app:create_app --factory --reload --port 8000
+```
+
+- **Interactive Swagger Documentation:** [http://localhost:8000/docs](http://localhost:8000/docs)
+- **ReDoc Documentation:** [http://localhost:8000/redoc](http://localhost:8000/redoc)
+- **OpenAPI JSON Schema:** [http://localhost:8000/openapi.json](http://localhost:8000/openapi.json)
+- **Liveness Probe:** `GET http://localhost:8000/health/live`
+- **Readiness Probe:** `GET http://localhost:8000/health/ready`
+- **Analytics Endpoints:** `GET http://localhost:8000/api/v1/metrics/overview`, `GET http://localhost:8000/api/v1/metrics/events-over-time`, `GET http://localhost:8000/api/v1/metrics/ride-status`, `GET http://localhost:8000/api/v1/metrics/top-routes`, `GET http://localhost:8000/api/v1/metrics/pipeline`, `GET http://localhost:8000/api/v1/events`
+
+**Running the Analytics Test Suites:**
+```bash
+# Run API unit and integration test suite
+pytest tests/unit/api tests/integration/api -v
+
+# Run full repository regression suite (438 tests)
+pytest
+```
+
+---
+
 ### Option 4: Local Synthetic Event Generator
 
 ```bash
@@ -265,6 +295,7 @@ StreamForge is developed with strict adherence to rigorous software engineering 
 | **Day 7** | [DAY_7.md](DAY_7.md) | Telemetry & Observability | Boundary-aware Kafka partition lag tracking, broker watermark queries, and pipeline latency metrics. |
 | **Day 8** | [DAY_8.md](DAY_8.md) | Decoupled Background Telemetry | Monotonic drift-compensating `BackgroundLagObserver`, administrative RPCs, 2.74x throughput gain (190.12 EPS). |
 | **Day 9** | [DAY_9.md](DAY_9.md) | Fault Tolerance & Chaos | Database failure recovery with full jitter, process crash recovery (Scenarios A/B/C), cooperative Kafka rebalance callbacks, and live PostgreSQL outage chaos testing. |
+| **Day 10** | [DAY_10.md](DAY_10.md) | Analytics API Development | Production-grade FastAPI REST analytics layer, engine-enforced PostgreSQL read-only transactions, centralized half-open interval validation, AnyIO threadpool execution, and 438 regression tests passing. |
 
 ---
 

@@ -208,3 +208,38 @@ def test_realtime_pipeline_e2e_happy_path(live_repo, isolated_topic):
     assert ride["estimated_fare"] is not None, "estimated_fare was not backfilled"
     assert ride["final_fare"] is not None, "final_fare was not recorded"
     assert ride["completed_at"] is not None, "completed_at timestamp was not recorded"
+
+    # -------------------------------------------------------------------------
+    # STAGE 8: Query Analytics API to verify end-to-end streaming visibility
+    # Kafka -> PostgreSQL -> FastAPI Analytics REST Layer
+    # -------------------------------------------------------------------------
+    from fastapi.testclient import TestClient
+    from streamforge.api import create_app
+
+    app = create_app(repository=live_repo)
+    with TestClient(app) as client:
+        # 1. Verify health probe
+        health_res = client.get("/health/ready")
+        assert health_res.status_code == 200
+        assert health_res.json()["status"] == "ready"
+        assert health_res.json()["database"] == "connected"
+
+        # 2. Verify recent events endpoint surfaces the streamed ride
+        events_res = client.get("/api/v1/events?limit=20")
+        assert events_res.status_code == 200
+        recent_events = events_res.json()
+        ride_event_ids = {e["event_id"] for e in recent_events if e.get("ride_id") == ride_id}
+        assert len(ride_event_ids) >= 1, f"Streamed ride {ride_id} not visible in Analytics API recent events"
+
+        # 3. Verify ride-status breakdown reflects completed status
+        status_res = client.get("/api/v1/metrics/ride-status")
+        assert status_res.status_code == 200
+        statuses = {item["status"]: item["count"] for item in status_res.json()}
+        assert "ride.completed" in statuses
+        assert statuses["ride.completed"] >= 1
+
+        # 4. Verify pipeline metrics operational stats
+        pipeline_res = client.get("/api/v1/metrics/pipeline")
+        assert pipeline_res.status_code == 200
+        pipe_data = pipeline_res.json()
+        assert pipe_data["total_dlq_events"] >= 0

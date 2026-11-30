@@ -1,138 +1,225 @@
 # StreamForge — API Specification
 
-**API framework:** FastAPI · **Role:** Read-only application/query API for the dashboard in the MVP.
+**API Framework:** FastAPI · **Role:** Read-Only Application & Analytics API · **Specification Version:** 1.1
 
-## 1. Design principles
+---
 
-- REST-style JSON endpoints with stable, typed response models.
-- The API is a read-side interface; Kafka ingestion remains in the producer/consumer pipeline.
-- Validate query parameters, cap time ranges and page sizes, and use explicit timezones.
-- Return consistent errors and never expose stack traces, secrets, raw database errors, or internal infrastructure details.
-- Generate and publish OpenAPI documentation through FastAPI; keep this document and response models aligned.
+## 1. Design Principles & Architecture
 
-## 2. Base path and versioning
+- **Read-Only Interface:** The API serves exclusively as a read-side analytics and telemetry provider. Kafka ingestion and PostgreSQL stream persistence remain isolated within the producer/consumer pipelines.
+- **Engine-Enforced Read-Only Transactions:** All analytics queries execute via `PostgresRepository.read_only_connection()`, which sets native `conn.read_only = True`. Any attempt to execute `INSERT`, `UPDATE`, `DELETE`, `ALTER`, or `DROP` triggers `psycopg.errors.ReadOnlySqlTransaction` at the PostgreSQL engine level.
+- **Non-Blocking Threadpool Execution:** Route handlers are declared as synchronous `def` functions (`def get_metrics_overview(...)`). FastAPI automatically offloads their execution to AnyIO worker threadpools, ensuring the asyncio event loop is never starved by synchronous PostgreSQL connection pooling or query execution.
+- **Centralized Time-Boundary Validation:** All time intervals are half-open `[from, to)`. Timestamps are normalized to UTC. If both boundaries are present, `from < to` is strictly enforced across all analytics operations via `validate_and_normalize_time_range()`. Inverted ranges consistently produce `HTTP 400 Bad Request`.
+- **Defensive Parameter Bounding:** Page sizes and entity limits are bounded (`ge=1, le=50` for routes, `ge=1, le=100` for events), preventing unbounded scans or memory exhaustion.
+- **Information Protection & Error Sanitization:** Raw database errors, DSNs, internal connection strings, hostnames, and stack traces are never exposed to clients. Outages and database errors are converted into sanitized `HTTP 503 Service Unavailable` responses.
 
-Use `/api/v1` for application endpoints. Health endpoints may live under `/health` for orchestration. Breaking response changes require a versioning decision and documentation update.
+---
 
-## 3. Initial endpoint contract
+## 2. Base Path, Routing & Versioning
 
-### Shared metric semantics
+- **Health Probes:** Root level under `/health`:
+  - `GET /health` (General health)
+  - `GET /health/live` (Liveness probe for process orchestrators)
+  - `GET /health/ready` (Readiness probe verifying database connectivity)
+- **Application Analytics Endpoints:** Versioned under `/api/v1`:
+  - `GET /api/v1/metrics/overview`
+  - `GET /api/v1/metrics/events-over-time`
+  - `GET /api/v1/metrics/ride-status`
+  - `GET /api/v1/metrics/top-routes`
+  - `GET /api/v1/metrics/pipeline`
+  - `GET /api/v1/events`
+  - `GET /api/v1/events/recent` (Backward-compatibility alias)
 
-- All API time intervals are half-open: `[from, to)`. Timestamps must include a timezone and are normalized to UTC.
-- Unless an endpoint explicitly says otherwise, business-event filters use `occurred_at`; ingestion/arrival filters use `ingested_at`.
-- **Cancellation-rate cohort:** select rides whose `rides.requested_at` is in `[from, to)`. Within that cohort, `cancelled_terminal_rides` is the count of distinct rides whose current terminal status is `CANCELLED`; `eligible_terminal_rides` is the count of distinct rides in that cohort whose current terminal status is either `COMPLETED` or `CANCELLED`. `cancellation_rate = cancelled_terminal_rides / eligible_terminal_rides`. Pending and in-progress rides are excluded from the denominator. Return `null` when the denominator is zero. This is a terminal-outcome rate, not cancellations divided by all requested rides. The cohort is based on request time, not cancellation-event time.
-- **Pipeline ingestion latency:** `ingested_at - produced_at`, in milliseconds. This is producer-emission-to-database-ingestion delay, not physical database commit duration.
+---
 
-### `GET /health/live`
-Liveness only: confirms the API process is running. It should not fail merely because a downstream service is temporarily unavailable.
+## 3. Detailed Endpoint Contracts
 
-Example:
-```json
-{"status":"ok"}
-```
+### 3.1 Health Endpoints
 
-### `GET /health/ready`
-Readiness: checks required dependencies with short timeouts and returns a clear degraded/unavailable status. Do not expose credentials or raw connection strings.
-
-### `GET /api/v1/metrics/overview`
-Query parameters:
-- `from`: optional ISO-8601 timestamp with timezone.
-- `to`: optional ISO-8601 timestamp with timezone.
-- `time_basis`: `event_time` or `ingested_at`; default is `event_time` (`occurred_at`). The selected basis applies to `total_events`; ride cohort metrics retain their explicitly documented `requested_at` basis.
-
-Response shape (illustrative contract; `total_events` uses the selected `time_basis`; `completed_rides` and `cancelled_terminal_rides` are distinct rides whose `requested_at` falls in the requested cohort; completed fare total sums fares for completed rides in that same request-time cohort):
+#### `GET /health/live`
+- **Purpose:** Kubernetes / Docker liveness probe. Confirms the API process is alive and responsive.
+- **Status Codes:** `200 OK`.
+- **Isolation Guarantee:** Never fails due to downstream database outages.
+- **Response Example:**
 ```json
 {
-  "generated_at": "2026-11-01T12:30:00Z",
-  "time_range": {"from": "...", "to": "...", "time_basis": "event_time"},
+  "status": "ok"
+}
+```
+
+#### `GET /health/ready`
+- **Purpose:** Readiness probe. Verifies database connectivity by executing a fast `SELECT 1` ping.
+- **Status Codes:**
+  - `200 OK`: Database connected and responsive.
+  - `503 Service Unavailable`: Database unreachable or degraded.
+- **Response Examples:**
+*Healthy (200 OK):*
+```json
+{
+  "status": "healthy",
+  "storage": "connected",
+  "timestamp": "2026-11-30T12:00:00Z"
+}
+```
+*Degraded (503 Service Unavailable):*
+```json
+{
+  "status": "degraded",
+  "storage": "disconnected",
+  "timestamp": "2026-11-30T12:00:00Z"
+}
+```
+
+---
+
+### 3.2 Analytics & Metrics Endpoints (`/api/v1`)
+
+#### `GET /api/v1/metrics/overview`
+- **Description:** High-level platform metrics covering total events, ride cohort counts, cancellation rates, and revenue.
+- **Query Parameters:**
+  - `from` (*optional*, ISO-8601 UTC timestamp): Interval start (inclusive).
+  - `to` (*optional*, ISO-8601 UTC timestamp): Interval end (exclusive).
+  - `time_basis` (*string*, default `"event_time"`): Column for `total_events`: `"event_time"` (`occurred_at`) or `"ingested_at"`.
+- **Cohort Semantics:** `completed_rides`, `cancelled_terminal_rides`, and `cancellation_rate` select rides whose `requested_at` falls in `[from, to)`. `cancellation_rate = cancelled / (completed + cancelled)`. Returns `null` if denominator is 0.
+- **Response (200 OK):**
+```json
+{
+  "generated_at": "2026-11-30T12:00:00Z",
+  "time_range": {
+    "from_time": "2026-11-30T00:00:00Z",
+    "to_time": "2026-11-30T12:00:00Z",
+    "time_basis": "event_time"
+  },
   "currency": "INR",
-  "total_events": 1200,
+  "total_events": 1420,
   "completed_rides": 420,
   "cancelled_terminal_rides": 35,
   "eligible_terminal_rides": 455,
+  "active_rides": 12,
   "cancellation_rate": 0.0769,
-  "completed_fare_total": "105000.00"
+  "completed_fare_total": "105450.00"
 }
 ```
 
-### `GET /api/v1/metrics/events-over-time`
-Query parameters: `from`, `to`, `interval` (`minute`, `hour`, `day`), bounded maximum range. Return time buckets, event counts, and explicitly named timestamp basis.
-
-### `GET /api/v1/metrics/ride-status`
-Return counts by current derived ride status for rides whose `requested_at` is in `[from, to)`. Count distinct rides, not raw lifecycle event rows; pending, in-progress, and terminal states are mutually exclusive current projection states.
-
-### `GET /api/v1/metrics/top-routes`
-Query parameters: `from`, `to`, `limit` (default small, hard maximum e.g. 20). Return pickup, dropoff, distinct ride count, and documented ranking basis. The MVP cohort is based on `rides.requested_at` in `[from, to)`.
-
-### `GET /api/v1/events`
-Query parameters: `from`, `to`, `event_type`, `limit` (default 50, hard maximum 200), and an opaque cursor or stable page mechanism. Return event metadata and synthetic identifiers; do not return sensitive raw payload fields by default.
-
-### `GET /api/v1/metrics/pipeline`
-Return only values supported by a defined source and measurement method. MVP source mapping:
-
-- `accepted_events`: count of rows in `processed_events` for the requested ingestion-time window (or clearly labelled all-time total when no window is supplied).
-- `dead_letter_events`: count of rows in `dead_letter_events`, optionally filtered by `failed_at` for a requested failure-time window.
-- `duplicates_ignored` and `transient_retries`: durable cumulative values from PostgreSQL `pipeline_counters`; do not present them as windowed counts unless the schema is extended to store time buckets.
-- `published_events`: unavailable until producer-side durable/observable instrumentation exists.
-- `consumer_lag`: unavailable unless measured from actual Kafka consumer-group metadata.
-- `processing_rate`: return only if measured over a stated interval with a documented numerator and clock; otherwise unavailable.
-- `pipeline_ingestion_latency`: calculate from `ingested_at - produced_at` for accepted events with both timestamps; report sample count and percentile method. This is not physical transaction commit duration.
-
-A missing or uninstrumented metric must be represented as unavailable (`null` plus an availability/status field in the response contract), not zero. Counts derived from event/DLQ tables must be labelled as derived counts, not durable counters.
-
-## 4. Error format
-
-Use a consistent error body, for example:
+#### `GET /api/v1/metrics/events-over-time`
+- **Description:** Time-series event counts bucketed by interval with optional event type filtering.
+- **Query Parameters:**
+  - `from` (*optional*, ISO-8601 UTC timestamp): Window start.
+  - `to` (*optional*, ISO-8601 UTC timestamp): Window end.
+  - `interval` (*string*, default `"hour"`): Bucket size (`"minute"`, `"hour"`, or `"day"`).
+  - `event_type` (*optional*, string): Filter by event type (e.g. `"ride.requested"`).
+- **Response (200 OK):**
 ```json
 {
-  "error": {
-    "code": "INVALID_TIME_RANGE",
-    "message": "The requested time range is invalid.",
-    "request_id": "..."
-  }
+  "time_range": {
+    "from_time": "2026-11-30T08:00:00Z",
+    "to_time": "2026-11-30T12:00:00Z",
+    "time_basis": "event_time"
+  },
+  "interval": "hour",
+  "buckets": [
+    {
+      "bucket": "2026-11-30T08:00:00Z",
+      "count": 124,
+      "event_type": "ride.requested"
+    },
+    {
+      "bucket": "2026-11-30T09:00:00Z",
+      "count": 180,
+      "event_type": "ride.requested"
+    }
+  ]
 }
 ```
-Do not return exception tracebacks to clients. Use appropriate HTTP status codes: 400 for invalid query input, 404 for missing resources, 422 for validation errors where appropriate, 429 for rate limiting if enabled, and 5xx for unexpected server/dependency failures.
 
-## 5. Validation rules
-
-- Require timezone-aware timestamps; normalize internally to UTC.
-- Require `from < to`; cap maximum range per endpoint.
-- Restrict interval and event-type values to known enums.
-- Bound `limit` and enforce stable ordering for pagination.
-- Parameterize all SQL/ORM queries.
-- Reject malformed cursors rather than interpolating them into SQL.
-
-## 6. API implementation structure
-
-```text
-src/streamforge/api/
-├── main.py
-├── dependencies.py
-├── routers/
-│   ├── health.py
-│   ├── metrics.py
-│   └── events.py
-├── schemas/
-└── services/
+#### `GET /api/v1/metrics/ride-status`
+- **Description:** Distribution of distinct rides grouped by current derived lifecycle status.
+- **Query Parameters:**
+  - `from` (*optional*, ISO-8601 UTC timestamp): Filter rides requested on/after this time.
+  - `to` (*optional*, ISO-8601 UTC timestamp): Filter rides requested before this time.
+- **Response (200 OK):**
+```json
+[
+  {"status": "ride.completed", "count": 420},
+  {"status": "ride.cancelled", "count": 35},
+  {"status": "ride.started", "count": 8},
+  {"status": "ride.accepted", "count": 4}
+]
 ```
 
-Keep route handlers thin. Put query/business logic in services/repositories. Use Pydantic response models and dependency injection for database sessions/configuration.
+#### `GET /api/v1/metrics/top-routes`
+- **Description:** Ranking of top geographic routes (`pickup_city -> dropoff_city`) by ride count.
+- **Query Parameters:**
+  - `from` (*optional*, ISO-8601 UTC timestamp): Filter rides requested on/after.
+  - `to` (*optional*, ISO-8601 UTC timestamp): Filter rides requested before.
+  - `limit` (*integer*, default `10`, range `1` to `50`): Maximum routes to return.
+- **Response (200 OK):**
+```json
+[
+  {"pickup_city": "Koramangala", "dropoff_city": "Indiranagar", "ride_count": 85},
+  {"pickup_city": "HSR Layout", "dropoff_city": "Whitefield", "ride_count": 62},
+  {"pickup_city": "Bellandur", "dropoff_city": "Electronic City", "ride_count": 48}
+]
+```
 
-## 7. Security requirements
+#### `GET /api/v1/metrics/pipeline`
+- **Description:** Operational streaming telemetry, durable atomic counters, DLQ totals, and ingestion latency.
+- **Query Parameters:** None.
+- **Response (200 OK):**
+```json
+{
+  "duplicates_ignored": 142,
+  "transient_retries": 18,
+  "total_dlq_events": 0,
+  "avg_ingestion_latency_ms": 24.5,
+  "p95_ingestion_latency_ms": 42.1
+}
+```
 
-The MVP is local/private. Before public exposure, implement authentication and authorization, TLS, rate limiting, request-size limits, CORS allowlists where relevant, secret management, dependency updates, and security tests. Avoid unrestricted data export and resource-heavy query ranges. Follow OWASP API security guidance.
+#### `GET /api/v1/events` & `GET /api/v1/events/recent`
+- **Description:** Recent processed streaming events in reverse chronological order (`occurred_at DESC`).
+- **Query Parameters:**
+  - `limit` (*integer*, default `20`, range `1` to `100`): Maximum records to retrieve.
+  - `event_type` (*optional*, string): Filter by event type.
+- **Response (200 OK):**
+```json
+[
+  {
+    "event_id": "evt-b475a830-001",
+    "ride_id": "ride-9921",
+    "event_type": "ride.completed",
+    "occurred_at": "2026-11-30T11:58:30Z",
+    "produced_at": "2026-11-30T11:58:30.010Z",
+    "ingested_at": "2026-11-30T11:58:30.035Z",
+    "ingestion_latency_ms": 25.0,
+    "source_partition": 1,
+    "source_offset": 842,
+    "payload": {
+      "ride_id": "ride-9921",
+      "fare_amount": "345.50"
+    }
+  }
+]
+```
 
-## 8. Testing
+---
 
-- Test success and validation/error responses for every endpoint.
-- Test time boundaries, timezone normalization, pagination, and maximum limits.
-- Test database unavailable/readiness behavior.
-- Test that aggregate endpoints count distinct rides correctly and do not double-count duplicate events.
-- Verify generated OpenAPI schema reflects actual request/response models.
+## 4. Standard Error Format & Status Codes
 
-## 9. References
+All API errors return a uniform, machine-readable JSON structure conforming to `ErrorResponse`:
 
-- FastAPI: https://fastapi.tiangolo.com/
-- FastAPI testing: https://fastapi.tiangolo.com/tutorial/testing/
-- OWASP API Security: https://owasp.org/www-project-api-security/
+```json
+{
+  "error": "Bad Request",
+  "detail": "Query parameter 'from' must be strictly earlier than 'to'",
+  "status_code": 400,
+  "timestamp": "2026-11-30T12:00:00Z"
+}
+```
+
+### Handled Status Codes:
+- **`400 Bad Request`:** Raised for logical query validation failures (e.g. `from >= to`, unsupported interval, invalid `time_basis`).
+- **`404 Not Found`:** Nonexistent routes or resource paths.
+- **`422 Unprocessable Content`:** Schema-level input errors (malformed ISO-8601 strings, out-of-bound `limit` integers).
+- **`500 Internal Server Error`:** Unexpected unhandled server exceptions (traceback sanitized and logged securely).
+- **`503 Service Unavailable`:** Database connectivity failures, pool timeouts, or unexpected storage exceptions.

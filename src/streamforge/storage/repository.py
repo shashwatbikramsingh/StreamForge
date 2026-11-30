@@ -12,6 +12,7 @@ Implements:
 import json
 import logging
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -163,6 +164,25 @@ class EventRepository(ABC):
     def get_ride(self, ride_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve current projected ride state."""
         pass
+
+    def ping(self, timeout_seconds: float = 2.0) -> bool:
+        """
+        Public health-check probe to verify underlying storage connectivity.
+        Default implementation returns True. Overridden by database-backed implementations.
+        """
+        return True
+
+    @contextmanager
+    def read_only_connection(self):
+        """
+        Public context manager to obtain a read-only database connection.
+        Default implementation yields self or underlying connection.
+        """
+        if hasattr(self, "connection"):
+            with self.connection() as conn:
+                yield conn
+        else:
+            yield self
 
 
 class InMemoryRepository(EventRepository):
@@ -452,3 +472,7 @@ class InMemoryRepository(EventRepository):
 
     def get_ride(self, ride_id: str) -> Optional[Dict[str, Any]]:
         return self.rides.get(ride_id)
+
+    def ping(self, timeout_seconds: float = 2.0) -> bool:
+        """In-memory storage is always healthy and responsive."""
+        return True

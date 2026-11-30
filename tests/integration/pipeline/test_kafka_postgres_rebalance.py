@@ -619,12 +619,18 @@ def test_cooperative_rebalance_reassigns_only_migrating_partitions(isolated_topi
                 )
                 assert cur.fetchone()["total"] == 10
 
-        # Wait briefly for synchronous offset commits to land on Kafka coordinator
-        time.sleep(1.0)
+        # Ensure both consumers have completed offset commits
+        c1.wait_for_signal("OFFSET_COMMIT_SUCCESS", timeout=20.0)
+        c2.wait_for_signal("OFFSET_COMMIT_SUCCESS", timeout=20.0)
 
-        # 4. Kafka broker committed offset auditing across all 3 partitions
-        watermarks = query_partition_watermarks(topic, [0, 1, 2])
-        committed = query_partition_committed_offsets(group_id, topic, [0, 1, 2])
+        # Bounded polling for synchronous offset commits to land on Kafka coordinator
+        start_wait = time.time()
+        while time.time() - start_wait < 15.0:
+            watermarks = query_partition_watermarks(topic, [0, 1, 2])
+            committed = query_partition_committed_offsets(group_id, topic, [0, 1, 2])
+            if all(committed[p] == watermarks[p][1] for p in [0, 1, 2] if watermarks[p][1] > 0):
+                break
+            time.sleep(0.5)
 
         logger.info("Partition watermarks: %s", watermarks)
         logger.info("Committed offsets: %s", committed)

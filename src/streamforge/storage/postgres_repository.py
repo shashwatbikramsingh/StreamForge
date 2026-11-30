@@ -7,6 +7,7 @@ transactions after rejected event transactions have rolled back.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import logging
 from datetime import datetime, timezone
@@ -180,6 +181,51 @@ class PostgresRepository(EventRepository):
         if self._pool.closed:
             self._pool.open()
         return self._pool.connection()
+
+    def connection(self):
+        """
+        Public context manager to obtain a pooled PostgreSQL connection.
+        Lazily opens the underlying connection pool if not already active.
+        """
+        return self._connection()
+
+    @contextmanager
+    def read_only_connection(self):
+        """
+        Public context manager to obtain a pooled PostgreSQL connection
+        configured with engine-enforced read-only transaction semantics.
+        Mutations (INSERT, UPDATE, DELETE, etc.) are strictly blocked by the database.
+        Restores original transaction state when leaving context.
+        """
+        with self.connection() as conn:
+            orig = getattr(conn, "read_only", None)
+            try:
+                if hasattr(conn, "read_only"):
+                    conn.read_only = True
+                yield conn
+            finally:
+                if hasattr(conn, "info") and hasattr(conn, "rollback"):
+                    status_val = getattr(getattr(conn, "info", None), "transaction_status", None)
+                    if status_val != 0:
+                        conn.rollback()
+                if hasattr(conn, "read_only"):
+                    conn.read_only = orig
+
+    def ping(self, timeout_seconds: float = 2.0) -> bool:
+        """
+        Public health-check probe to verify active database connectivity.
+        Executes a fast SELECT 1 query against the connection pool.
+        Returns True if database is healthy and reachable, False otherwise.
+        """
+        try:
+            with self.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1;")
+                    row = cur.fetchone()
+                    return row is not None
+        except Exception as exc:
+            logger.warning("Database ping health check failed: %s", exc)
+            return False
 
     def close(self) -> None:
         """Close the managed connection pool if owned by this instance."""

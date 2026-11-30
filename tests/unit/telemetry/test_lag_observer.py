@@ -282,7 +282,9 @@ class TestBackgroundLagObserverThread:
             admin_client=mock_admin,
         )
         obs.start()
-        time.sleep(0.06)
+        start_wait = time.time()
+        while time.time() - start_wait < 1.0 and obs.samples < 2:
+            time.sleep(0.01)
         obs.stop()
 
         assert obs.samples >= 2
@@ -360,7 +362,9 @@ class TestBackgroundLagObserverThread:
             admin_client=mock_admin,
         )
         obs.start()
-        time.sleep(0.06)
+        start_wait = time.time()
+        while time.time() - start_wait < 1.0 and obs.samples < 2:
+            time.sleep(0.01)
         obs.stop()
 
         # Overrun of 35 ms with 10 ms interval genuinely misses scheduled intervals
