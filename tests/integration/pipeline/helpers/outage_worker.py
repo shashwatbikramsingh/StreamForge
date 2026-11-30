@@ -49,19 +49,21 @@ def emit_signal(signal_name: str, payload: Optional[Dict[str, Any]] = None) -> N
 class InstrumentedDatabaseRetryPolicy(DatabaseRetryPolicy):
     """
     Subclasses production DatabaseRetryPolicy to instrument retry attempts and
-    success callbacks with IPC notification while executing genuine production logic.
+    success/exhaustion callbacks with IPC notification while executing genuine production logic.
     """
 
     def __init__(
         self,
-        on_retry: Optional[Callable[[int, float, Exception], None]] = None,
+        on_retry: Optional[Callable[[int, int, float, Exception], None]] = None,
         on_success: Optional[Callable[[int], None]] = None,
+        on_exhausted: Optional[Callable[[int, int, Exception], None]] = None,
         *args,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self.on_retry = on_retry
         self.on_success = on_success
+        self.on_exhausted = on_exhausted
 
     def execute(self, operation: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         attempts = 0
@@ -83,11 +85,14 @@ class InstrumentedDatabaseRetryPolicy(DatabaseRetryPolicy):
 
                 if attempts >= self.config.max_retries:
                     logger.error(
-                        "Database transaction retries exhausted after %d attempts. Last error (%s): %s",
+                        "Database transaction retries exhausted after %d retries (%d total attempts). Last error (%s): %s",
+                        attempts,
                         attempts + 1,
                         type(exc).__name__,
                         exc,
                     )
+                    if self.on_exhausted:
+                        self.on_exhausted(attempts, attempts + 1, exc)
                     raise
 
                 backoff = self.config.calculate_backoff(
@@ -96,15 +101,17 @@ class InstrumentedDatabaseRetryPolicy(DatabaseRetryPolicy):
                 )
                 attempts += 1
                 logger.warning(
-                    "Transient database error on attempt %d/%d (%s: %s). Retrying in %.4fs...",
-                    attempts,
+                    "Transient database error on attempt %d/%d (retry %d/%d) (%s: %s). Retrying in %.4fs...",
+                    attempts + 1,
                     self.config.max_retries + 1,
+                    attempts,
+                    self.config.max_retries,
                     type(exc).__name__,
                     exc,
                     backoff,
                 )
                 if self.on_retry:
-                    self.on_retry(attempts, backoff, exc)
+                    self.on_retry(attempts, attempts + 1, backoff, exc)
                 self.sleep_fn(backoff)
 
 
@@ -181,25 +188,48 @@ def main() -> int:
         jitter=True,
     )
 
-    def on_retry(attempt: int, backoff: float, exc: Exception) -> None:
+    def on_retry(retry_number: int, total_attempts_so_far: int, backoff: float, exc: Exception) -> None:
         emit_signal(
             "DB_RETRYING",
             {
                 "worker_id": args.worker_id,
-                "attempt": attempt,
+                "attempt": retry_number,  # preserved for backward compatibility with 4B
+                "attempt_number": retry_number,
+                "total_attempts": total_attempts_so_far,
                 "backoff": backoff,
+                "backoff_seconds": backoff,
                 "error": str(exc),
                 "error_type": type(exc).__name__,
+                "exception_class": type(exc).__name__,
                 "sqlstate": getattr(exc, "sqlstate", None),
             },
         )
 
-    def on_success(attempt: int) -> None:
+    def on_success(retries_performed: int) -> None:
         emit_signal(
             "DB_RETRY_SUCCEEDED",
             {
                 "worker_id": args.worker_id,
-                "attempts": attempt,
+                "attempts": retries_performed,
+                "retries_performed": retries_performed,
+                "total_attempts": retries_performed + 1,
+            },
+        )
+
+    def on_exhausted(retries_performed: int, total_attempts: int, exc: Exception) -> None:
+        emit_signal(
+            "DB_RETRY_EXHAUSTED",
+            {
+                "worker_id": args.worker_id,
+                "retry_count": retries_performed,
+                "retries_performed": retries_performed,
+                "total_attempts": total_attempts,
+                "attempt_number": retries_performed,
+                "final_error": str(exc),
+                "error": str(exc),
+                "exception_class": type(exc).__name__,
+                "error_type": type(exc).__name__,
+                "sqlstate": getattr(exc, "sqlstate", None),
             },
         )
 
@@ -207,6 +237,7 @@ def main() -> int:
         config=retry_config,
         on_retry=on_retry,
         on_success=on_success,
+        on_exhausted=on_exhausted,
     )
 
     pool = psycopg_pool.ConnectionPool(

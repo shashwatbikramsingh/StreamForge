@@ -30,6 +30,7 @@ class EventPublisher:
         producer: Any = None,
         queue_wait_timeout_seconds: float = 5.0,
         poll_interval_seconds: float = 0.1,
+        producer_config: Optional[Dict[str, Any]] = None,
     ) -> None:
         if (
             math.isnan(queue_wait_timeout_seconds)
@@ -44,6 +45,7 @@ class EventPublisher:
         self.dry_run = dry_run or (producer is None and KafkaProducer is None)
         self.queue_wait_timeout_seconds = queue_wait_timeout_seconds
         self.poll_interval_seconds = poll_interval_seconds
+        self.producer_config = producer_config
 
         self.enqueued_count = 0
         self.published_count = 0  # Compatibility counter with existing checks
@@ -59,9 +61,12 @@ class EventPublisher:
                     "bootstrap.servers": self.settings.kafka_bootstrap_servers,
                     "client.id": "streamforge-event-producer",
                     "acks": "all",  # Strongest durability guarantee
-                    "retries": 3,
+                    "enable.idempotence": True,
                     "linger.ms": 5,
+                    "message.timeout.ms": 60000,
                 }
+                if self.producer_config:
+                    conf.update(self.producer_config)
                 self._producer = KafkaProducer(conf)
             except Exception as e:
                 logger.warning(

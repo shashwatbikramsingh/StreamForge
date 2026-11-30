@@ -405,6 +405,7 @@ The StreamForge storage layer deliberately enforces two distinct SQL mechanisms:
 | **M3: Step 3D-A** | Active DB Batch Rebalance | Rebalance during in-flight DB lock | Lock releases; DB commits first | DB commits before offset commit; 0 lag | **PASSED** (Live) |
 | **M3: Step 3D-B** | Lost Partition Ownership | `max.poll.interval.ms` (6s) expires in DB lock | Stale commit rejected (`UNKNOWN_MEMBER_ID`) | C1 halts; C2 replays & deduplicates; 0 lag | **PASSED** (Live) |
 | **M4: Step 4B** | Live Container Transient Outage | `docker stop -t 1 streamforge-postgres` | In-process bounded retry + auto-reconnect | Process PID preserved; 0 restarts; 0 lag | **PASSED** (Live) |
+| **M4: Step 4C** | Live Container Prolonged Outage | `docker stop -t 1` kept DOWN until retry budget exhausted | Bounded exponential retry + full jitter $\to$ fail-stop | Stationary offsets (`-1001`); clean DB rollback (0 rows); C2 cold recovery; 0 lag | **PASSED** (Live) |
 
 ---
 
@@ -445,20 +446,130 @@ The StreamForge storage layer deliberately enforces two distinct SQL mechanisms:
       - Exactly 0 dead letter events in `dead_letter_events`.
       - Final residual Kafka lag across all 3 partitions: **0**.
 
+### 10.3 Step 4C: PostgreSQL Prolonged Outage, Retry Exhaustion & Cold Recovery
+- **Test File**: [test_kafka_postgres_outage.py](file:///e:/project/Streamforge/tests/integration/pipeline/test_kafka_postgres_outage.py)
+- **Worker Subprocess**: [outage_worker.py](file:///e:/project/Streamforge/tests/integration/pipeline/helpers/outage_worker.py)
+- **Objective**: Prove that when an infrastructure outage exceeds the retry budget:
+  1. The worker process does NOT advance Kafka offsets.
+  2. Bounded retries exhaust cleanly after the configured attempts (`max_retries=4`, 5 total attempts).
+  3. The worker enters a safe fail-stop state (`_halted=True`, `SIGNAL:WORKER_HALTED`) and terminates with exit code 1.
+  4. The uncommitted database transaction rolls back cleanly, leaving 0 partial writes.
+  5. A cold replacement consumer (`Consumer 2`) successfully takes over the consumer group upon database restoration, polls the uncommitted batch from offset 0, and achieves zero residual lag.
+- **Retry Policy Math**:
+  - `max_retries`: 4 (allowing 1 initial attempt + 4 retry attempts = 5 total attempts)
+  - `initial_backoff`: 0.5s, `backoff_multiplier`: 1.5, `max_backoff`: 2.0s
+  - `jitter`: True (AWS Full Jitter: $D_n = \text{Uniform}(0, \min(2.0, 0.5 \cdot 1.5^n))$)
+  - Theoretical cumulative backoff limit: 4.0625s (expected mean ~2.03s).
+- **Execution Trace & Event Timeline**:
+  1. **Topic Isolation & Initial Watermarks**: Created 3-partition topic `streamforge.outage.<uuid>`.
+  2. **Advisory Lock & Trigger Setup**: Held parent advisory lock `987655` and installed statement trigger on `rides` matching `application_name = sf-outage-c1-*`.
+  3. **Event Ingestion**: Published 10 events across all 3 partitions (P0: 4, P1: 3, P2: 3). Initial uncommitted offsets: `{0: -1001, 1: -1001, 2: -1001}`.
+  4. **Consumer 1 Launch & Pause**: Consumer 1 (PID 21000) polled 10 events (`SIGNAL:BATCH_POLLED`), entered multi-table atomic transaction (`SIGNAL:DB_TRANSACTION_ACTIVE`), and paused inside trigger waiting for advisory lock (`wait_event='advisory'`).
+  5. **Prolonged Fault Injection**: Parent detected paused backend in `pg_stat_activity` and executed `docker stop -t 1 streamforge-postgres`. PostgreSQL remained DOWN throughout all subsequent retry attempts.
+  6. **Retry Exhaustion Sequence**:
+     - *Attempt 1 (In-flight connection broken)*: Raised `AdminShutdown` (SQLSTATE `57P01`).
+     - *Retry 1 (Attempt 2)*: Reconnect attempt failed immediately with `OperationalError` (`could not receive data from server`). Backoff: 0.0574s.
+     - *Retry 2 (Attempt 3)*: Connection pool checkout timed out after 1.00s (`PoolTimeout`). Backoff: 0.3033s.
+     - *Retry 3 (Attempt 4)*: Connection pool checkout timed out after 1.00s (`PoolTimeout`). Backoff: 0.4631s.
+     - *Retry 4 (Attempt 5)*: Final retry timed out after 1.00s (`PoolTimeout`). Backoff: 1.4991s.
+  7. **Fail-Stop & Halt Signals**:
+     - `InstrumentedDatabaseRetryPolicy` invoked `on_exhausted`, emitting `SIGNAL:DB_RETRY_EXHAUSTED` (`retry_count=4, total_attempts=5, final_error="couldn't get a connection after 1.00 sec"`).
+     - Worker entered halted state (`_halted=True`), emitted `SIGNAL:WORKER_HALTED`, and terminated with expected failure exit code 1.
+  8. **Zero Offset Advancement Invariant**:
+     - Consumer 1 emitted **0** `OFFSET_COMMIT_SUCCESS` signals and **0** `DB_COMMITTED` signals.
+     - Kafka coordinator committed offsets remained completely stationary: `{0: -1001, 1: -1001, 2: -1001}`.
+  9. **Database Rollback Invariant**:
+     - Parent restarted PostgreSQL (`docker start streamforge-postgres`) and verified readiness (`pg_isready`).
+     - Querying database confirmed: exactly **0** rows in `processed_events`, **0** rows in `rides`, and **0** rows in `dead_letter_events`. The aborted transaction left zero partial state.
+  10. **Consumer 2 Cold Recovery**:
+      - Launched replacement consumer (`Consumer 2`, PID 33828) with identical topic and group.
+      - Consumer 2 connected to restored PostgreSQL, polled all 10 uncommitted events starting from offset 0, and atomically processed the entire batch.
+      - Committed 10 events to PostgreSQL (`SIGNAL:DB_COMMITTED`, 10 accepted, 0 duplicates).
+      - Committed Kafka offsets for all 10 messages (`SIGNAL:OFFSET_COMMIT_SUCCESS`).
+      - Cleanly stopped with exit code 0.
+  11. **Final Verification**:
+      - `processed_events`: exactly 10 persisted events.
+      - `rides`: exactly 10 updated ride records (all status `ride.requested`).
+      - `dead_letter_events`: 0 DLQ entries.
+      - Final Kafka committed offsets: `{0: 4, 1: 3, 2: 3}`, exactly matching partition high watermarks `{0: (0, 4), 1: (0, 3), 2: (0, 3)}`.
+      - Residual Kafka consumer lag: **0** across all 3 partitions.
+
 ---
 
-## 11. Production Code Audit & Invariant Verification
+## 11. Milestone 4, Step 4D — Kafka Broker Interruption & Recovery
 
-1. **Callback Failure Fail-Stop**:
+### Overview & Failure Boundaries
+Step 4D subjects the ingestion pipeline to infrastructure-level Kafka broker failures on a single-node KRaft cluster (`confluentinc/cp-kafka:7.6.0`). Unlike process crashes, broker outages sever the primary transport layer. We execute and validate three targeted chaos experiments:
+
+1. **Step 4D-A: Producer Outage Buffer & Retry Recovery**
+   - **Failure Boundary**: Broker goes offline *before* application events are enqueued.
+   - **Mechanism**: The producer configures `enable.idempotence=True`, `message.timeout.ms=60000`, and unbounded retries (`INT32_MAX`). While the broker container is stopped (`docker stop -t 1 streamforge-kafka`), 10 events are enqueued via `produce()`. The producer queues them in librdkafka's internal delivery buffer without blocking or dropping.
+   - **Recovery**: Once the broker container is restored (`docker start streamforge-kafka`), the background delivery thread reconnects, flushes all 10 events in order, receives broker acks with zero delivery failures, and verifies that the topic contains exactly 11 records (1 warmup + 10 outage messages) with zero duplicates.
+
+2. **Step 4D-B: Consumer Offset Commit Failure During Kafka Outage**
+   - **Failure Boundary**: Broker terminates *between* atomic PostgreSQL database commit and Kafka offset commitment.
+   - **Mechanism**: Consumer 1 polls 10 events across 3 partitions and commits the entire batch atomically to PostgreSQL (`SIGNAL:DB_COMMITTED`, 10 accepted, 0 duplicates). An instrumentation hook intercepts right before synchronous offset commit (`SIGNAL:OFFSET_COMMIT_READY`). The Kafka container is stopped abruptly. Consumer 1 is released (`PROCEED_COMMIT`), and calls `commit(asynchronous=False)`.
+   - **Fail-Stop Verification**: Because the coordinator is offline, librdkafka's commit aborts with `KafkaError{code=_WAIT_COORD,val=-180,str="Commit failed: Local: Waiting for coordinator"}`. The worker sets `_halted=True`, emits `SIGNAL:WORKER_HALTED`, and exits with code 1 without corrupting state or falsely claiming commit success.
+   - **Stationary Offset Invariant**: Broker is restored. Group committed offsets are verified stationary at `-1001` across all partitions (zero offset advancement occurred).
+   - **Cold Recovery & Idempotent Deduplication**: Consumer 2 (cold replacement, fresh PID) launches with the identical group and topic. It replays all 10 uncommitted events from offset 0, attempts to insert them, detects 10 duplicate keys against `processed_events`, skips duplicate inserts (`duplicates=10, accepted=0`), and successfully commits Kafka offsets.
+   - **Durability Invariant**: Final database count is exactly 10 in `processed_events`, 10 in `rides`, 0 in `dead_letter_events`. Kafka committed offsets equal high watermarks (`{0: 4, 1: 3, 2: 3}`), and residual lag is 0.
+
+3. **Step 4D-C: Consumer Fetch Interruption & Automatic Reconnection**
+   - **Failure Boundary**: Broker terminates while an idle consumer is actively polling a topic.
+   - **Mechanism**: Consumer launches, subscribes to topic partitions `[0, 1, 2]`, and enters `poll_and_process_batch()`. The broker container is stopped for 3 seconds. The consumer process remains alive (PID unchanged, zero crashes, zero restarts).
+   - **Recovery**: The broker container is restored. 5 events are published across partitions `[0, 1, 2]`. The consumer automatically reconnects, receives partition assignments, ingests all 5 events, commits to PostgreSQL, and commits Kafka offsets cleanly.
+   - **Durability Invariant**: 5 events persisted to PostgreSQL, zero duplicates, committed offsets match partition high watermarks (`{0: 2, 1: 2, 2: 1}`), residual lag is 0.
+
+4. **Step 4E: Combined Infrastructure Chaos Test (PostgreSQL & Kafka Dual Outage)**
+   - **Failure Boundary**: Compound infrastructure failure — PostgreSQL connection terminates during in-flight event persistence, recovers via `DatabaseRetryPolicy`, followed immediately by Kafka broker termination before consumer offset commitment.
+   - **Mechanism**:
+     1. 10 events published across 3 Kafka partitions (`P0: 4, P1: 3, P2: 3`). Initial group committed offsets are at sentinel `-1001`.
+     2. Statement trigger on `rides` matching application name intercepts Consumer 1 inside active multi-table batch transaction on advisory lock `998811`.
+     3. PostgreSQL container stopped abruptly (`docker stop -t 1 streamforge-postgres`).
+     4. Connection severed with `AdminShutdown` (SQLSTATE `57P01`). `InstrumentedDatabaseRetryPolicy` captures exception and begins exponential backoff (`SIGNAL:DB_RETRYING`, backoff `0.2139s`).
+     5. PostgreSQL container restored. Pause trigger dropped. Consumer 1's connection pool re-establishes connectivity.
+     6. Transaction retry succeeds (`SIGNAL:DB_RETRY_SUCCEEDED`, 1 retry, 2 total attempts). All 10 events committed atomically to PostgreSQL (`SIGNAL:DB_COMMITTED`, `accepted: 10, duplicates: 0`).
+     7. Instrumentation intercepts right before synchronous Kafka offset commit (`SIGNAL:OFFSET_COMMIT_READY`).
+     8. Kafka container stopped abruptly (`docker stop -t 1 streamforge-kafka`).
+     9. Consumer 1 released via `PROCEED_COMMIT` on stdin, attempts synchronous commit against dead broker.
+     10. Offset commit fails with `KafkaError{code=_WAIT_COORD,val=-180,str="Commit failed: Local: Waiting for coordinator"}`.
+     11. Consumer 1 sets `_halted=True`, emits `SIGNAL:WORKER_HALTED`, and terminates with clean failure exit code `1`.
+     12. Confirmed: Consumer 1 never emitted `SIGNAL:OFFSET_COMMIT_SUCCESS`. All 10 rows in `processed_events` and `rides` remain intact.
+     13. Kafka container restored. Group committed offsets confirmed stationary at `{0: -1001, 1: -1001, 2: -1001}` (zero premature offset advancement).
+     14. Consumer 2 (cold replacement, fresh PID `2664`) launched. Replays uncommitted batch from offset 0, deduplicates all 10 records against PostgreSQL (`accepted: 0, duplicates: 10, total_processed: 10`), and commits Kafka offsets.
+   - **Durability Invariants**: Exactly 10 events in `processed_events`, 10 in `rides`, 0 in `dead_letter_events`, 0 duplicate rows. Final committed offsets `{0: 4, 1: 3, 2: 3}` match partition high watermarks; residual Kafka lag is **0**.
+
+### Live Test Execution Evidence
+```text
+tests/integration/pipeline/test_kafka_broker_outage.py::test_producer_outage_delivery_recovery PASSED [ 25%]
+tests/integration/pipeline/test_kafka_broker_outage.py::test_consumer_commit_broker_outage_halts_and_recovers PASSED [ 50%]
+tests/integration/pipeline/test_kafka_broker_outage.py::test_consumer_fetch_broker_interruption_recovers PASSED [ 75%]
+tests/integration/pipeline/test_kafka_broker_outage.py::test_combined_postgres_and_kafka_outage_recovery PASSED [100%]
+
+======================== 4 passed in 161.36s (0:02:41) ========================
+```
+
+---
+
+## 12. Production Code Audit & Invariant Verification
+
+1. **Producer Reliability Configuration**:
+   - `enable.idempotence = True`: Prevents duplicate records on retries and guarantees in-order partition delivery with `max.in.flight.requests.per.connection <= 5`.
+   - `message.timeout.ms = 60000`: Provides a 60-second recovery budget during infrastructure interruptions.
+   - `retries`: Set to librdkafka default (`INT32_MAX`) so retry exhaustion is driven exclusively by `message.timeout.ms`.
+2. **Database Resilience Policy**:
+   - `DatabaseRetryPolicy`: Bounded exponential backoff with full jitter for transient socket dropouts (`AdminShutdown`, `OperationalError`, `PoolTimeout`).
+   - Guarantees multi-table atomicity across connection restarts.
+3. **Callback Failure Fail-Stop**:
    - `_on_partitions_assigned`: Raises `RuntimeError` and sets `_halted = True` if `incremental_assign` fails.
    - `_on_partitions_revoked`: Purges revoked partitions from local state before calling librdkafka.
    - `_on_partitions_lost`: Purges lost partitions immediately. Sets `_halted = True` and raises if unassign fails. Never attempts offset commits.
-2. **Fail-Closed Ownership Guard**:
+4. **Fail-Closed Ownership Guard**:
    - `StreamConsumerWorker._commit_batch_offsets` and `_commit_offset_for_message` verify that all target partitions are in `self.assigned_partitions`. If unassigned or empty, raises `RuntimeError` and blocks commit.
-3. **Thread Safety & Process Tree Control**:
+5. **Thread Safety & Process Tree Control**:
    - `confluent_kafka.Consumer` instances are never invoked concurrently. Subprocess IPC signals are queued safely; message resumption (`consumer.resume()`) is scheduled onto the main event loop thread.
    - On Windows, subprocess controllers employ tree-kill (`taskkill /F /T /PID`) to guarantee that child worker processes and database connections are hermetically torn down upon test termination.
-4. **Hermetic Resource Cleanup**:
+6. **Hermetic Resource Cleanup**:
    - Subprocess controllers use dedicated cleanup handlers (`stop_and_wait()`, `kill_and_wait()`).
    - Every integration test dynamically creates and deletes unique Kafka topics (`streamforge.rebalance.<uuid>`, `streamforge.outage.<uuid>`).
    - Statement triggers and PostgreSQL functions are safely dropped using dedicated autocommit connections (`DROP TRIGGER IF EXISTS`, `DROP FUNCTION IF EXISTS`).
@@ -466,7 +577,7 @@ The StreamForge storage layer deliberately enforces two distinct SQL mechanisms:
 
 ---
 
-## 12. Final Acceptance & Full Repository Metrics
+## 13. Final Acceptance & Full Repository Metrics
 
 ### Full Regression Suite Status
 ```text
@@ -474,13 +585,23 @@ The StreamForge storage layer deliberately enforces two distinct SQL mechanisms:
 platform win32 -- Python 3.13.7, pytest-9.2.0, pluggy-1.7.0
 rootdir: E:\project\Streamforge
 configfile: pyproject.toml
-collected 346 items
+collected 351 items
 
-346 passed in 109.84s (0:01:49)
+........................................................................ [ 20%]
+........................................................................ [ 41%]
+........................................................................ [ 61%]
+........................................................................ [ 82%]
+...............................................................          [100%]
+351 passed in 318.50s (0:05:18)
 ```
 
 ### Breakdown by Reliability Suite
-- **Chaos & Fault Injection Suite** ([test_kafka_postgres_outage.py](file:///e:/project/Streamforge/tests/integration/pipeline/test_kafka_postgres_outage.py)): **1 / 1 passed** (Step 4B transient outage)
+- **Chaos & Infrastructure Outage Suite** ([test_kafka_broker_outage.py](file:///e:/project/Streamforge/tests/integration/pipeline/test_kafka_broker_outage.py)): **4 / 4 passed**
+  - Step 4D-A: `test_producer_outage_delivery_recovery`
+  - Step 4D-B: `test_consumer_commit_broker_outage_halts_and_recovers`
+  - Step 4D-C: `test_consumer_fetch_broker_interruption_recovers`
+  - Step 4E: `test_combined_postgres_and_kafka_outage_recovery`
+- **PostgreSQL Outage & Retry Suite** ([test_kafka_postgres_outage.py](file:///e:/project/Streamforge/tests/integration/pipeline/test_kafka_postgres_outage.py)): **2 / 2 passed** (Step 4B transient outage & Step 4C prolonged outage)
 - **Rebalance Integration Suite** ([test_kafka_postgres_rebalance.py](file:///e:/project/Streamforge/tests/integration/pipeline/test_kafka_postgres_rebalance.py)): **4 / 4 passed**
 - **Rebalance Unit Suite** ([test_worker_rebalance.py](file:///e:/project/Streamforge/tests/unit/consumer/test_worker_rebalance.py)): **23 / 23 passed**
 - **Crash Recovery Suite** ([test_kafka_postgres_crash_recovery.py](file:///e:/project/Streamforge/tests/integration/pipeline/test_kafka_postgres_crash_recovery.py)): **8 / 8 passed**
@@ -489,24 +610,13 @@ collected 346 items
 - **PostgreSQL Storage Suites**: **38 / 38 passed**
 - **Stream Processor Engine Suites**: **122 / 122 passed**
 
-### Working Tree State (Unstaged & Uncommitted)
-- **Modified Tracked Files**:
-  - `src/streamforge/consumer/worker.py`
-  - `src/streamforge/storage/__init__.py`
-  - `src/streamforge/storage/postgres_repository.py`
-  - `tests/unit/consumer/test_worker_polling.py`
-  - `tests/unit/consumer/test_worker_safety.py`
-  - `tests/unit/storage/test_postgres_repository.py`
-- **Untracked Artifacts & Harness Files**:
+### Working Tree State (Unstaged & Uncommitted for Milestone 4)
+- **Modified Tracked Files (Unstaged)**:
   - `DAY_9.md`
-  - `src/streamforge/storage/retry.py`
-  - `tests/integration/pipeline/helpers/crash_worker.py`
+  - `src/streamforge/producer/publisher.py`
   - `tests/integration/pipeline/helpers/outage_worker.py`
-  - `tests/integration/pipeline/helpers/rebalance_worker.py`
-  - `tests/integration/pipeline/test_kafka_postgres_crash_recovery.py`
   - `tests/integration/pipeline/test_kafka_postgres_outage.py`
-  - `tests/integration/pipeline/test_kafka_postgres_rebalance.py`
-  - `tests/unit/consumer/test_worker_rebalance.py`
-  - `tests/unit/storage/test_postgres_retry.py`
-  - `tests/unit/storage/test_retry.py`
-- All changes remain strictly **unstaged and uncommitted**. Zero commits or pushes executed.
+- **Untracked Test & Helper Files**:
+  - `tests/integration/pipeline/helpers/kafka_outage_worker.py`
+  - `tests/integration/pipeline/test_kafka_broker_outage.py`
+- All changes remain strictly **unstaged and uncommitted** pending release authorization. Zero commits or pushes executed.

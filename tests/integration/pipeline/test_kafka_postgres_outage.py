@@ -261,28 +261,29 @@ def wait_for_postgres_ready(timeout: float = 15.0) -> None:
     raise TimeoutError(f"PostgreSQL container did not become ready within {timeout}s")
 
 
-def install_pause_trigger_on_rides(repo: PostgresRepository, app_name: str, lock_id: int) -> None:
+def install_pause_trigger_on_rides(repo: Optional[PostgresRepository] = None, app_name: str = "", lock_id: int = 0) -> None:
     """Install statement trigger on rides to block queries from app_name on advisory lock."""
-    with repo._connection() as conn:
-        with conn.transaction():
-            with conn.cursor() as cur:
-                cur.execute(f"""
-                    CREATE OR REPLACE FUNCTION streamforge_test_pause_rides() RETURNS trigger AS $$
-                    BEGIN
-                        IF current_setting('application_name', true) = '{app_name}' THEN
-                            PERFORM pg_advisory_lock({lock_id});
-                            PERFORM pg_advisory_unlock({lock_id});
-                        END IF;
-                        RETURN NULL;
-                    END;
-                    $$ LANGUAGE plpgsql;
-                """)
-                cur.execute("""
-                    DROP TRIGGER IF EXISTS trg_streamforge_pause_rides ON rides;
-                    CREATE TRIGGER trg_streamforge_pause_rides
-                    AFTER INSERT OR UPDATE ON rides
-                    FOR EACH STATEMENT EXECUTE FUNCTION streamforge_test_pause_rides();
-                """)
+    settings = get_settings()
+    with psycopg.connect(settings.postgres_dsn, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                CREATE OR REPLACE FUNCTION streamforge_test_pause_rides() RETURNS trigger AS $$
+                BEGIN
+                    IF current_setting('application_name', true) = '{app_name}' THEN
+                        PERFORM pg_advisory_lock({lock_id});
+                        PERFORM pg_advisory_unlock({lock_id});
+                    END IF;
+                    RETURN NULL;
+                END;
+                $$ LANGUAGE plpgsql;
+            """)
+            cur.execute("""
+                DROP TRIGGER IF EXISTS trg_streamforge_pause_rides ON rides;
+                CREATE TRIGGER trg_streamforge_pause_rides
+                AFTER INSERT OR UPDATE ON rides
+                FOR EACH STATEMENT EXECUTE FUNCTION streamforge_test_pause_rides();
+            """)
+    logger.info("Installed pause trigger on rides for app_name=%s, lock_id=%d", app_name, lock_id)
     logger.info("Installed pause trigger on rides for app_name=%s, lock_id=%d", app_name, lock_id)
 
 
@@ -660,6 +661,360 @@ def test_postgres_transient_outage_recovers_without_restarting_consumer(live_rep
         drop_pause_trigger_on_rides(live_repo)
 
         # Delete test Kafka topic
+        try:
+            kafka_admin.delete_topics([topic]).get(topic).result(timeout=5.0)
+            logger.info("Deleted test topic: %s", topic)
+        except Exception as e:
+            logger.warning("Could not delete test topic %s: %s", topic, e)
+
+
+# -------------------------------------------------------------------------
+# Step 4C: PostgreSQL Prolonged Outage & Retry Exhaustion Test
+# -------------------------------------------------------------------------
+
+def test_postgres_prolonged_outage_exhausts_retries_and_recovers(live_repo, kafka_admin):
+    """
+    Step 4C: Live prolonged PostgreSQL outage verification.
+
+    Validates that when PostgreSQL remains unavailable until retries are exhausted:
+    1. Consumer 1 executes exactly the configured retry budget (4 retries, 5 total attempts)
+       with exponential backoff and AWS Full Jitter.
+    2. Each retry records attempt_number, total_attempts, exception_class, sqlstate, and backoff.
+    3. When retries are exhausted, Consumer 1 emits SIGNAL:DB_RETRY_EXHAUSTED.
+    4. Consumer 1 enters fail-stop halted state (SIGNAL:WORKER_HALTED) and terminates without crashing.
+    5. Consumer 1 emits zero OFFSET_COMMIT_SUCCESS signals; Kafka committed offsets remain unchanged (-1001).
+    6. Consumer 1 process never restarts (0 restarts).
+    7. When PostgreSQL is restored, database verification confirms Consumer 1's aborted transaction
+       left zero rows in processed_events, rides, and DLQ.
+    8. Consumer 2 launches with the same consumer group and topic, polls the uncommitted batch from offset 0,
+       persists all 10 events idempotently, commits Kafka offsets, and achieves zero residual lag.
+    """
+    settings = get_settings()
+    topic = f"streamforge.outage.{uuid.uuid4().hex[:8]}"
+    group_id = f"group-prolonged-{uuid.uuid4().hex[:8]}"
+    lock_id = 987655
+    c1_app_name = f"sf-outage-c1-{uuid.uuid4().hex[:6]}"
+    c2_app_name = f"sf-outage-c2-{uuid.uuid4().hex[:6]}"
+
+    # Step 1: Create isolated topic with 3 partitions
+    print(f"\n>>> [4C] STEP 1: Creating topic {topic}...", flush=True)
+    fs = kafka_admin.create_topics([NewTopic(topic, num_partitions=3, replication_factor=1)])
+    fs[topic].result(timeout=10.0)
+    time.sleep(1.0)
+
+    # Step 2: Ensure PostgreSQL is healthy and acquire parent advisory lock
+    print(f">>> [4C] STEP 2: Acquiring advisory lock {lock_id}...", flush=True)
+    ensure_postgres_healthy()
+    lock_conn = psycopg.connect(settings.postgres_dsn)
+    with lock_conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_lock(%s);", (lock_id,))
+    logger.info("Parent acquired advisory lock %d on session connection.", lock_id)
+
+    install_pause_trigger_on_rides(live_repo, app_name=c1_app_name, lock_id=lock_id)
+
+    c1: Optional[OutageWorkerController] = None
+    c2: Optional[OutageWorkerController] = None
+
+    try:
+        # Step 3: Publish 10 events across all 3 partitions
+        print(">>> [4C] STEP 3: Publishing 10 events across 3 partitions...", flush=True)
+        producer = confluent_kafka.Producer({"bootstrap.servers": settings.kafka_bootstrap_servers})
+        generator = RideEventGenerator()
+        partition_counts = {0: 4, 1: 3, 2: 3}
+        published_event_ids: List[str] = []
+        published_ride_ids: List[str] = []
+
+        for p, count in partition_counts.items():
+            for _ in range(count):
+                evt, _ = generator.generate_ride_requested()
+                published_event_ids.append(evt.event_id)
+                published_ride_ids.append(evt.ride_id)
+                producer.produce(
+                    topic=topic,
+                    partition=p,
+                    key=evt.ride_id.encode("utf-8"),
+                    value=json.dumps(evt.to_kafka_dict()).encode("utf-8"),
+                )
+
+        unflushed = producer.flush(timeout=10.0)
+        assert unflushed == 0, f"Failed to flush {unflushed} Kafka messages!"
+        assert len(published_event_ids) == 10
+        print(">>> [4C] Published 10 events across partitions 0, 1, 2.", flush=True)
+
+        # Step 4: Record initial uncommitted offsets & watermarks before Consumer 1
+        initial_offsets = query_group_committed_offsets(group_id, topic, [0, 1, 2])
+        watermarks_initial = query_partition_watermarks(topic, [0, 1, 2])
+        print(f">>> [4C] Initial committed offsets: {initial_offsets}", flush=True)
+        print(f">>> [4C] Partition watermarks: {watermarks_initial}", flush=True)
+        # In confluent-kafka, uncommitted offsets for a fresh group are OFFSET_INVALID (-1001)
+        for p in [0, 1, 2]:
+            assert initial_offsets[p] in (-1001, -1), f"Expected uncommitted offset on partition {p}, got {initial_offsets[p]}"
+
+        # Step 5: Launch Consumer 1 with identical retry configuration
+        print(f">>> [4C] STEP 5: Launching Consumer 1 (app_name={c1_app_name})...", flush=True)
+        c1 = OutageWorkerController(
+            topic=topic,
+            group_id=group_id,
+            worker_id="C1",
+            batch_size=10,
+            poll_timeout=1.0,
+            app_name=c1_app_name,
+            max_retries=4,
+            initial_backoff=0.5,
+            backoff_multiplier=1.5,
+            max_backoff=2.0,
+            pool_timeout=1.0,
+            connect_timeout=2,
+        )
+
+        c1_initial_pid = c1.pid
+        assert c1_initial_pid > 0
+
+        ready_payload = c1.wait_for_signal("READY", timeout=20.0)
+        assert ready_payload is not None, "Consumer 1 failed to emit READY signal!"
+        c1_worker_pid = ready_payload["pid"]
+        print(f">>> [4C] Consumer 1 READY with pid={c1_worker_pid}", flush=True)
+
+        db_conn_payload = c1.wait_for_signal("DB_CONNECTION_READY", timeout=20.0)
+        assert db_conn_payload is not None, "Consumer 1 failed to emit DB_CONNECTION_READY signal!"
+        assert db_conn_payload["pid"] == c1_worker_pid
+
+        polled_payload = c1.wait_for_signal("BATCH_POLLED", timeout=20.0)
+        assert polled_payload is not None, "Consumer 1 failed to poll batch!"
+        assert polled_payload["count"] == 10
+        print(">>> [4C] Consumer 1 BATCH_POLLED 10 messages.", flush=True)
+
+        tx_payload = c1.wait_for_signal("DB_TRANSACTION_ACTIVE", timeout=20.0)
+        assert tx_payload is not None, "Consumer 1 failed to enter DB transaction!"
+        assert tx_payload["count"] == 10
+
+        # Step 6: Detect Consumer 1 paused backend waiting on advisory lock
+        print(f">>> [4C] STEP 6: Detecting paused backend for app_name={c1_app_name}...", flush=True)
+        paused_backend = wait_for_paused_backend(app_name=c1_app_name, timeout=20.0)
+        assert paused_backend is not None, f"Consumer 1 backend was not detected waiting on advisory lock: {paused_backend}"
+        print(f">>> [4C] Consumer 1 backend detected paused: pid={paused_backend.get('pid')}", flush=True)
+
+        # Step 7: Inject PROLONGED Outage (PostgreSQL stays DOWN until retries exhausted)
+        print(">>> [4C] STEP 7: Fault injection - stopping streamforge-postgres container...", flush=True)
+        stop_postgres_container(timeout_sec=1)
+        print(">>> [4C] streamforge-postgres container stopped. Keeping database DOWN for retry exhaustion...", flush=True)
+
+        # Close parent lock_conn as server closed socket
+        try:
+            lock_conn.close()
+        except Exception:
+            pass
+
+        # Step 8: Wait for Consumer 1 retry exhaustion and fail-stop
+        print(">>> [4C] STEP 8: Waiting for Consumer 1 retry exhaustion...", flush=True)
+        exhausted_payload = c1.wait_for_signal("DB_RETRY_EXHAUSTED", timeout=30.0)
+        assert exhausted_payload is not None, "Consumer 1 failed to emit DB_RETRY_EXHAUSTED signal!"
+        print(f">>> [4C] Captured DB_RETRY_EXHAUSTED: {exhausted_payload}", flush=True)
+
+        halted_payload = c1.wait_for_signal("WORKER_HALTED", timeout=15.0)
+        assert halted_payload is not None, "Consumer 1 failed to emit WORKER_HALTED signal!"
+        print(f">>> [4C] Captured WORKER_HALTED: reason={halted_payload.get('reason')}", flush=True)
+
+        # Wait for Consumer 1 process to exit
+        c1_exit_code = c1.proc.wait(timeout=10.0)
+        assert c1_exit_code != 0, f"Consumer 1 unexpectedly exited with success code: {c1_exit_code}"
+        print(f">>> [4C] Consumer 1 exited with expected failure code: {c1_exit_code}", flush=True)
+
+        # Invariants on Consumer 1 failure:
+        # A. Exactly 4 retries performed (5 total attempts: 1 initial attempt + 4 retries)
+        c1_retries = c1.get_signals("DB_RETRYING")
+        assert len(c1_retries) == 4, f"Expected exactly 4 retries, got {len(c1_retries)}"
+        print(f">>> [4C] Verified exactly {len(c1_retries)} retries performed by Consumer 1.", flush=True)
+
+        for idx, retry_sig in enumerate(c1_retries, start=1):
+            print(
+                f"    [Retry {idx}/4] attempt_number={retry_sig.get('attempt_number')}, "
+                f"total_attempts={retry_sig.get('total_attempts')}, "
+                f"exception={retry_sig.get('exception_class')}, "
+                f"sqlstate={retry_sig.get('sqlstate')}, "
+                f"backoff={retry_sig.get('backoff_seconds'):.4f}s"
+            )
+            assert retry_sig["attempt_number"] == idx
+            assert retry_sig["backoff_seconds"] > 0
+            assert retry_sig["exception_class"] in ("AdminShutdown", "OperationalError", "ConnectionException", "PoolTimeout")
+
+        # First failure was AdminShutdown (SQLSTATE 57P01) from docker stop
+        assert c1_retries[0]["exception_class"] == "AdminShutdown"
+        assert c1_retries[0]["sqlstate"] == "57P01"
+
+        # Subsequent failures while container was down were connection-refused OperationalErrors or PoolTimeouts
+        assert c1_retries[-1]["exception_class"] in ("OperationalError", "PoolTimeout")
+
+        # B. Consumer 1 must NEVER commit offsets
+        c1_offset_commits = c1.get_signals("OFFSET_COMMIT_SUCCESS")
+        assert len(c1_offset_commits) == 0, f"Consumer 1 erroneously committed offsets: {c1_offset_commits}"
+        c1_db_commits = c1.get_signals("DB_COMMITTED")
+        assert len(c1_db_commits) == 0, f"Consumer 1 erroneously emitted DB_COMMITTED: {c1_db_commits}"
+
+        # C. Consumer 1 process never restarted (0 restarts)
+        assert c1.pid == c1_initial_pid
+
+        # Step 9: Verify Kafka committed offsets remain completely stationary
+        print(">>> [4C] STEP 9: Verifying Kafka committed offsets are stationary...", flush=True)
+        offsets_after_c1 = query_group_committed_offsets(group_id, topic, [0, 1, 2])
+        print(f">>> [4C] Committed offsets after Consumer 1 failure: {offsets_after_c1}", flush=True)
+        assert offsets_after_c1 == initial_offsets, (
+            f"Kafka offsets advanced during Consumer 1 failure! Expected {initial_offsets}, got {offsets_after_c1}"
+        )
+        print(">>> [4C] Confirmed zero offset advancement during failure.", flush=True)
+
+        # Step 10: Restore PostgreSQL container & verify zero partial writes in database
+        print(">>> [4C] STEP 10: Restoring streamforge-postgres container...", flush=True)
+        start_postgres_container()
+        wait_for_postgres_ready(timeout=20.0)
+        print(">>> [4C] PostgreSQL container restored and ready.", flush=True)
+
+        # Verify transaction rollback: database left 0 rows before Consumer 2 starts
+        print(">>> [4C] Verifying database rollback: zero rows before Consumer 2 recovery...", flush=True)
+        with psycopg.connect(settings.postgres_dsn, row_factory=dict_row) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*) AS total FROM processed_events WHERE event_id = ANY(%s);",
+                    (published_event_ids,),
+                )
+                assert cur.fetchone()["total"] == 0, "Partial writes found in processed_events before recovery!"
+
+                cur.execute(
+                    "SELECT COUNT(*) AS total FROM rides WHERE ride_id = ANY(%s);",
+                    (published_ride_ids,),
+                )
+                assert cur.fetchone()["total"] == 0, "Partial writes found in rides before recovery!"
+
+                cur.execute(
+                    "SELECT COUNT(*) AS total FROM dead_letter_events WHERE event_id = ANY(%s);",
+                    (published_event_ids,),
+                )
+                assert cur.fetchone()["total"] == 0, "Unintended DLQ entries found before recovery!"
+        print(">>> [4C] Confirmed zero rows in database (transaction rolled back cleanly).", flush=True)
+
+        # Cleanly drop pause trigger before launching Consumer 2
+        drop_pause_trigger_on_rides()
+
+        # Step 11: Launch Consumer 2 (Cold Recovery)
+        print(f">>> [4C] STEP 11: Launching Consumer 2 (cold recovery, app_name={c2_app_name})...", flush=True)
+        c2 = OutageWorkerController(
+            topic=topic,
+            group_id=group_id,
+            worker_id="C2",
+            batch_size=10,
+            poll_timeout=1.0,
+            app_name=c2_app_name,
+            max_retries=4,
+            initial_backoff=0.5,
+            backoff_multiplier=1.5,
+            max_backoff=2.0,
+            pool_timeout=1.0,
+            connect_timeout=2,
+        )
+
+        assert c2.pid != c1.pid, "Consumer 2 must run as a distinct process!"
+
+        c2_ready = c2.wait_for_signal("READY", timeout=20.0)
+        assert c2_ready is not None, "Consumer 2 failed to emit READY signal!"
+        c2_worker_pid = c2_ready["pid"]
+        assert c2_worker_pid != c1_worker_pid, "Consumer 2 worker PID must differ from Consumer 1!"
+        print(f">>> [4C] Consumer 2 READY with fresh pid={c2_worker_pid}", flush=True)
+
+        c2_db_conn = c2.wait_for_signal("DB_CONNECTION_READY", timeout=20.0)
+        assert c2_db_conn is not None, "Consumer 2 failed to emit DB_CONNECTION_READY signal!"
+
+        # Consumer 2 reprocesses all 10 uncommitted events from offset 0
+        c2_polled = c2.wait_for_signal("BATCH_POLLED", timeout=20.0)
+        assert c2_polled is not None, "Consumer 2 failed to poll uncommitted batch!"
+        assert c2_polled["count"] == 10
+        print(">>> [4C] Consumer 2 successfully polled all 10 uncommitted messages from offset 0.", flush=True)
+
+        c2_tx = c2.wait_for_signal("DB_TRANSACTION_ACTIVE", timeout=20.0)
+        assert c2_tx is not None, "Consumer 2 failed to enter DB transaction!"
+        assert c2_tx["count"] == 10
+
+        c2_committed = c2.wait_for_signal("DB_COMMITTED", timeout=20.0)
+        assert c2_committed is not None, "Consumer 2 failed to commit database transaction!"
+        assert c2_committed["accepted"] == 10
+        assert c2_committed["duplicates"] == 0
+        print(">>> [4C] Consumer 2 committed 10 accepted events to PostgreSQL (0 duplicates).", flush=True)
+
+        c2_offset = c2.wait_for_signal("OFFSET_COMMIT_SUCCESS", timeout=20.0)
+        assert c2_offset is not None, "Consumer 2 failed to commit Kafka offsets!"
+        assert c2_offset["message_count"] == 10
+        print(">>> [4C] Consumer 2 successfully committed Kafka offsets for all 10 messages.", flush=True)
+
+        c2_batch = c2.wait_for_signal("BATCH_COMPLETED", timeout=20.0)
+        assert c2_batch is not None, "Consumer 2 failed to complete batch!"
+        assert c2_batch["accepted"] == 10
+
+        c2_exit = c2.stop_and_wait(timeout=10.0)
+        assert c2_exit == 0, f"Consumer 2 exited with non-zero code: {c2_exit}"
+        print(">>> [4C] Consumer 2 stopped cleanly with exit code 0.", flush=True)
+
+        # Step 12: Verify final PostgreSQL persistence & zero duplicate rows
+        print(">>> [4C] STEP 12: Verifying final database persistence...", flush=True)
+        with psycopg.connect(settings.postgres_dsn, row_factory=dict_row) as conn:
+            with conn.cursor() as cur:
+                # 1. Exactly 10 processed events
+                cur.execute(
+                    "SELECT event_id, ride_id, source_partition, source_offset FROM processed_events WHERE event_id = ANY(%s);",
+                    (published_event_ids,),
+                )
+                event_rows = cur.fetchall()
+                assert len(event_rows) == 10, f"Expected 10 persisted events, found {len(event_rows)}"
+
+                # 2. Exactly 10 rides in rides table
+                cur.execute(
+                    "SELECT ride_id, status FROM rides WHERE ride_id = ANY(%s);",
+                    (published_ride_ids,),
+                )
+                ride_rows = cur.fetchall()
+                assert len(ride_rows) == 10, f"Expected 10 rides, found {len(ride_rows)}"
+                for r in ride_rows:
+                    assert r["status"] == "ride.requested"
+
+                # 3. 0 dead letter events
+                cur.execute(
+                    "SELECT COUNT(*) AS total FROM dead_letter_events WHERE event_id = ANY(%s);",
+                    (published_event_ids,),
+                )
+                assert cur.fetchone()["total"] == 0, "Unintended events found in DLQ!"
+        print(">>> [4C] Final database persistence verified: 10 events, 10 rides, 0 duplicates, 0 DLQ.", flush=True)
+
+        # Step 13: Verify Kafka coordinator committed offsets and zero residual lag
+        print(">>> [4C] STEP 13: Verifying final Kafka committed offsets and zero lag...", flush=True)
+        final_committed_offsets = query_group_committed_offsets(group_id, topic, [0, 1, 2])
+        final_watermarks = query_partition_watermarks(topic, [0, 1, 2])
+
+        print(f">>> [4C] Final committed offsets: {final_committed_offsets}", flush=True)
+        print(f">>> [4C] Final watermarks: {final_watermarks}", flush=True)
+
+        total_lag = 0
+        for p in [0, 1, 2]:
+            high_watermark = final_watermarks[p][1]
+            committed_offset = final_committed_offsets[p]
+            assert committed_offset == high_watermark, (
+                f"Partition {p} committed offset mismatch: expected {high_watermark}, got {committed_offset}"
+            )
+            lag = high_watermark - committed_offset
+            total_lag += lag
+
+        assert total_lag == 0, f"Expected 0 total Kafka lag, got {total_lag}"
+        print(">>> [4C] Final residual Kafka lag: 0 across all 3 partitions.", flush=True)
+
+    finally:
+        # Hermetic cleanup
+        if c1 and c1.proc.poll() is None:
+            c1.kill_and_wait(timeout=3.0)
+        if c2 and c2.proc.poll() is None:
+            c2.kill_and_wait(timeout=3.0)
+
+        # Always restore PostgreSQL container even on assertion failure
+        ensure_postgres_healthy()
+        drop_pause_trigger_on_rides()
+
+        # Clean up Kafka topic
         try:
             kafka_admin.delete_topics([topic]).get(topic).result(timeout=5.0)
             logger.info("Deleted test topic: %s", topic)
