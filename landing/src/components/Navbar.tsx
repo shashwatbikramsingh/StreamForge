@@ -6,9 +6,10 @@ import { GithubIcon, StreamForgeHexagonLogo } from './SocialIcons'
 interface NavbarProps {
   onGetStartedClick: () => void
   onExploreClick: () => void
+  onOpenDashboard?: () => void
 }
 
-export const Navbar: React.FC<NavbarProps> = ({ onGetStartedClick, onExploreClick }) => {
+export const Navbar: React.FC<NavbarProps> = ({ onGetStartedClick, onExploreClick, onOpenDashboard }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [activeSection, setActiveSection] = useState<string>('')
   const [isScrolled, setIsScrolled] = useState(false)
@@ -105,6 +106,19 @@ export const Navbar: React.FC<NavbarProps> = ({ onGetStartedClick, onExploreClic
           >
             <GithubIcon className="w-4 h-4" />
           </a>
+
+          {/* Live Studio entry button */}
+          {onOpenDashboard && (
+            <button
+              onClick={onOpenDashboard}
+              className="px-3.5 py-1.5 text-xs font-semibold text-[#E7D7BE] bg-[#E7D7BE]/10 hover:bg-[#E7D7BE]/20 border border-[#E7D7BE]/30 rounded-full flex items-center gap-1.5 transition-all shadow-sm hover:scale-[1.02] active:scale-[0.98]"
+              title="Open Day 11 Real-Time Analytics Studio"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              <span>Live Studio</span>
+              <ArrowUpRight className="w-3 h-3 text-[#E7D7BE]" />
+            </button>
+          )}
           
           {/* Get Started Pill Button with ArrowUpRight */}
           <button
@@ -163,6 +177,19 @@ export const Navbar: React.FC<NavbarProps> = ({ onGetStartedClick, onExploreClic
               )
             })}
             <div className="flex flex-col gap-2 pt-2 border-t border-white/10">
+              {onOpenDashboard && (
+                <button
+                  onClick={() => {
+                    setMobileMenuOpen(false)
+                    onOpenDashboard()
+                  }}
+                  className="w-full py-2.5 rounded-full border border-[#E7D7BE]/40 bg-[#E7D7BE]/10 text-[#E7D7BE] text-xs font-semibold flex items-center justify-center gap-1.5"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  <span>Live Analytics Studio</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+              )}
               <button
                 onClick={() => {
                   setMobileMenuOpen(false)
