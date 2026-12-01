@@ -16,6 +16,7 @@ import type {
   RecentEventsParams,
   RideStatusCount,
   RideStatusParams,
+  SessionStatus,
   TopRoute,
   TopRoutesParams,
 } from './types'
@@ -38,6 +39,8 @@ export interface RequestOptions {
   timeoutMs?: number
   signal?: AbortSignal
   headers?: Record<string, string>
+  method?: 'GET' | 'POST'
+  body?: unknown
 }
 
 export class StreamForgeApiClient {
@@ -71,12 +74,21 @@ export class StreamForgeApiClient {
     }
 
     try {
+      const method = options.method ?? 'GET'
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        ...(method !== 'GET' ? { 'X-Requested-With': 'StreamForgeUI' } : {}),
+        ...options.headers,
+      }
+      if (options.body !== undefined) {
+        headers['Content-Type'] = 'application/json'
+      }
+
       const response = await fetch(url, {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          ...options.headers,
-        },
+        method,
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        credentials: 'include',
         signal: controller.signal,
       })
 
@@ -136,6 +148,33 @@ export class StreamForgeApiClient {
    */
   public async getLiveness(options?: RequestOptions): Promise<HealthStatus> {
     return this.request<HealthStatus>('/health/live', options)
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1b. Authentication Session (HttpOnly cookie; no permanent secrets in bundle)
+  // ---------------------------------------------------------------------------
+
+  public async getSessionStatus(options?: RequestOptions): Promise<SessionStatus> {
+    return this.request<SessionStatus>('/api/v1/auth/session', options)
+  }
+
+  public async login(
+    username: string,
+    password: string,
+    options?: RequestOptions,
+  ): Promise<SessionStatus> {
+    return this.request<SessionStatus>('/api/v1/auth/login', {
+      ...options,
+      method: 'POST',
+      body: { username, password },
+    })
+  }
+
+  public async logout(options?: RequestOptions): Promise<SessionStatus> {
+    return this.request<SessionStatus>('/api/v1/auth/logout', {
+      ...options,
+      method: 'POST',
+    })
   }
 
   // ---------------------------------------------------------------------------

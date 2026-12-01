@@ -88,16 +88,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install ".[dev]"
 
-      - name: Start PostgreSQL 16 and Kafka KRaft services
+      - name: Start PostgreSQL 16, Role Provisioner, Redis 7, and Kafka KRaft services
         run: |
-          docker compose up -d --wait postgres kafka
+          docker compose up -d --wait postgres kafka redis
+          docker compose up --exit-code-from db-init-roles db-init-roles
           docker exec streamforge-postgres pg_isready -U postgres -d streamforge
+          docker exec streamforge-redis redis-cli ping
           docker exec streamforge-kafka kafka-topics --bootstrap-server localhost:29092 --list
 
       - name: Run PostgreSQL, Kafka, and chaos recovery integration tests
         run: |
           pytest \
             tests/unit/api/test_api_security_hardening.py::test_read_only_connection_blocks_database_mutation \
+            tests/integration/security \
             tests/integration/storage \
             tests/integration/producer \
             tests/integration/pipeline \
@@ -179,8 +182,13 @@ jobs:
       - name: Validate development and production Compose configurations
         env:
           POSTGRES_DB: streamforge
-          POSTGRES_USER: streamforge_ci
+          POSTGRES_USER: postgres
           POSTGRES_PASSWORD: streamforge_ci_validation_password
+          POSTGRES_WRITER_PASSWORD: streamforge_ci_writer_password
+          POSTGRES_READER_PASSWORD: streamforge_ci_reader_password
+          REDIS_PASSWORD: streamforge_ci_redis_password
+          API_AUTH_SECRET: streamforge_ci_auth_secret_at_least_32_characters
+          API_ALLOWED_HOSTS: api.streamforge.example.com
           CORS_ORIGINS: https://streamforge.example.com
         run: |
           docker compose -f docker-compose.yml config --quiet

@@ -250,7 +250,15 @@ def test_raw_test_record_allowed_in_dev_and_test(mock_producer):
 
 def test_raw_test_record_forbidden_in_production(mock_producer):
     """Test area: Raw test record — Strictly forbidden in production environment."""
-    settings = Settings(environment="production")
+    settings = Settings(
+        environment="production",
+        postgres_user="streamforge_writer",
+        postgres_password="ValidProdPassword123!",
+        api_auth_secret="valid-production-auth-secret-32-bytes-minimum",
+        api_keys="admin:prod-publisher-test-key",
+        api_cors_origins="https://app.streamforge.example.com",
+        redis_password="ValidProdRedisPass123!",
+    )
     publisher = EventPublisher(settings=settings, producer=mock_producer, dry_run=False)
 
     with pytest.raises(RuntimeError, match="publish_raw_test_record is only permitted"):

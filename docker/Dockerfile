@@ -40,6 +40,7 @@ USER appuser
 
 FROM runtime-base AS api
 
+ENV STREAMFORGE_SERVICE_ROLE=api
 EXPOSE 8000
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
@@ -50,6 +51,8 @@ CMD ["uvicorn", "streamforge.api.app:create_app", "--factory", "--host", "0.0.0.
 
 FROM runtime-base AS consumer
 
+ENV STREAMFORGE_SERVICE_ROLE=consumer
+
 HEALTHCHECK --interval=20s --timeout=3s --start-period=15s --retries=3 \
     CMD ["python", "-c", "import pathlib; assert 'streamforge.consumer' in pathlib.Path('/proc/1/cmdline').read_text()"]
 
@@ -57,6 +60,8 @@ CMD ["python", "-m", "streamforge.consumer", "--batch-size", "50", "--poll-timeo
 
 
 FROM runtime-base AS producer
+
+ENV STREAMFORGE_SERVICE_ROLE=producer
 
 HEALTHCHECK --interval=20s --timeout=3s --start-period=10s --retries=3 \
     CMD ["python", "-c", "import pathlib; assert 'streamforge.producer' in pathlib.Path('/proc/1/cmdline').read_text()"]

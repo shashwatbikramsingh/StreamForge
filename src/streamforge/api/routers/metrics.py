@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import List, Optional
 from fastapi import APIRouter, Depends, Query
 
+from streamforge.api.auth import require_scope
 from streamforge.api.dependencies import get_analytics_service
 from streamforge.api.schemas.analytics import (
     EventsOverTime,
@@ -19,7 +20,11 @@ from streamforge.api.schemas.analytics import (
 )
 from streamforge.api.services.analytics import AnalyticsService
 
-router = APIRouter(prefix="/metrics", tags=["Metrics"])
+router = APIRouter(
+    prefix="/metrics",
+    tags=["Metrics"],
+    dependencies=[Depends(require_scope("analytics:read"))],
+)
 
 
 @router.get(

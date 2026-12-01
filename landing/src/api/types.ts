@@ -140,3 +140,11 @@ export interface RecentEventsParams {
   limit?: number
   event_type?: string
 }
+
+export interface SessionStatus {
+  auth_enabled: boolean
+  authenticated: boolean
+  subject?: string | null
+  role?: string | null
+  scopes: string[]
+}

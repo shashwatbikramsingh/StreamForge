@@ -1,13 +1,15 @@
 import React from 'react'
 import { ConnectionStatus } from './ConnectionStatus'
 import type { DashboardSection } from './DashboardNavigation'
-import { Menu, ArrowUpRight, Clock } from 'lucide-react'
+import { Menu, ArrowUpRight, Clock, LogOut } from 'lucide-react'
 
 export interface DashboardHeaderProps {
   activeSection: DashboardSection
   onToggleMobileMenu: () => void
   onBackToLanding: () => void
   onRefresh?: () => void
+  onLogout?: () => void
+  sessionLabel?: string | null
 }
 
 const SECTION_DESCRIPTIONS: Record<DashboardSection, { title: string; subtitle: string }> = {
@@ -38,6 +40,8 @@ export const DashboardHeader: React.FC<DashboardHeaderProps> = ({
   onToggleMobileMenu,
   onBackToLanding,
   onRefresh,
+  onLogout,
+  sessionLabel,
 }) => {
   const current = SECTION_DESCRIPTIONS[activeSection]
 
@@ -73,6 +77,18 @@ export const DashboardHeader: React.FC<DashboardHeaderProps> = ({
 
         {/* Live Backend Connection Status Indicator */}
         <ConnectionStatus onRefresh={onRefresh} />
+
+        {/* Authenticated Session Sign Out */}
+        {onLogout && (
+          <button
+            onClick={onLogout}
+            title={sessionLabel ? `Signed in as ${sessionLabel}` : 'Sign out'}
+            className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.04] hover:bg-rose-500/10 text-xs font-medium text-[#D4CEBF] hover:text-rose-300 border border-white/10 transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Sign Out</span>
+          </button>
+        )}
 
         {/* Landing Page Link Button */}
         <button

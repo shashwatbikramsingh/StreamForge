@@ -8,11 +8,16 @@ from __future__ import annotations
 from typing import List, Optional
 from fastapi import APIRouter, Depends, Query
 
+from streamforge.api.auth import require_scope
 from streamforge.api.dependencies import get_analytics_service
 from streamforge.api.schemas.analytics import RecentEventRecord
 from streamforge.api.services.analytics import AnalyticsService
 
-router = APIRouter(prefix="/events", tags=["Events"])
+router = APIRouter(
+    prefix="/events",
+    tags=["Events"],
+    dependencies=[Depends(require_scope("events:read"))],
+)
 
 
 @router.get(

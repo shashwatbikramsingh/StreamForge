@@ -7,10 +7,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
-from fastapi import APIRouter, Depends, Response, status
+from typing import Optional
+from fastapi import APIRouter, Depends, Request, Response, status
 
+from streamforge.api.auth import AuthPrincipal, get_optional_principal
 from streamforge.api.dependencies import get_repository
 from streamforge.api.schemas.health import HealthStatus, ReadinessStatus
+from streamforge.config.settings import Settings, get_settings
 from streamforge.storage.repository import EventRepository
 
 logger = logging.getLogger("streamforge.api.health")
@@ -59,13 +62,22 @@ def health_live() -> HealthStatus:
     description="Probes PostgreSQL storage dependency with short timeout to confirm traffic readiness.",
 )
 def health_ready(
+    request: Request,
     response: Response,
     repo: EventRepository = Depends(get_repository),
+    principal: Optional[AuthPrincipal] = Depends(get_optional_principal),
 ) -> ReadinessStatus:
     """
     Readiness probe: runs synchronously in FastAPI worker threadpool to avoid blocking async event loop.
     Returns HTTP 200 if PostgreSQL connection probe succeeds, HTTP 503 if unavailable.
+    Diagnostic detail is redacted in production unless caller holds 'health:read'.
     """
+    settings: Settings = getattr(request.app.state, "settings", None) or get_settings()
+    show_detail = (
+        settings.environment != "production"
+        or (principal is not None and "health:read" in principal.scopes)
+    )
+
     try:
         is_ready = repo.ping(timeout_seconds=2.0)
     except Exception as exc:
@@ -78,7 +90,7 @@ def health_ready(
             service="streamforge-analytics-api",
             database="connected",
             timestamp=datetime.now(timezone.utc),
-            detail="Storage layer is active and accepting queries",
+            detail="Storage layer is active and accepting queries" if show_detail else None,
         )
 
     response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
@@ -87,5 +99,5 @@ def health_ready(
         service="streamforge-analytics-api",
         database="disconnected",
         timestamp=datetime.now(timezone.utc),
-        detail="Storage layer ping check failed or timed out",
+        detail="Storage layer ping check failed or timed out" if show_detail else None,
     )

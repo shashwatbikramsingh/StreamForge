@@ -2,12 +2,12 @@
 # StreamForge — Production Docker Compose Override
 # Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 #
-# Enforces:
-# - No public host port bindings for Kafka or PostgreSQL
+# Enforces (M2 + M4):
+# - No public host port bindings for Kafka, PostgreSQL, or Redis
 # - Internal-only Docker network for data/streaming services
-# - Loopback-only edge bindings until M4 auth/rate-limiting & M7 TLS ingress
-# - Mandatory environment secrets (fails fast if unset)
-# - Resource limits, read-only root filesystems, and no-new-privileges
+# - Least-privilege DB roles (streamforge_reader / streamforge_writer)
+# - Mandatory production secrets, auth, and Redis distributed rate limiting
+# - Loopback-only edge bindings until M7 TLS reverse proxy ingress
 # ==============================================================================
 
 services:
@@ -24,13 +24,41 @@ services:
     ports: !reset []
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set in production}
-      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in production}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in production}
     mem_limit: 1024m
     cpus: 1.0
 
+  db-init-roles:
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in production}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set in production}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_WRITER_PASSWORD: ${POSTGRES_WRITER_PASSWORD:?POSTGRES_WRITER_PASSWORD must be set in production}
+      POSTGRES_READER_PASSWORD: ${POSTGRES_READER_PASSWORD:?POSTGRES_READER_PASSWORD must be set in production}
+
+  redis:
+    ports: !reset []
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in production}
+      - --maxmemory
+      - 96mb
+      - --maxmemory-policy
+      - allkeys-lru
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in production}
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    mem_limit: 256m
+    cpus: 0.5
+
   api:
-    ports: !reset
+    ports: !override
       - "127.0.0.1:8000:8000"
     environment:
       STREAMFORGE_ENV: production
@@ -38,9 +66,22 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set in production}
-      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in production}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in production}
+      POSTGRES_USER: streamforge_reader
+      POSTGRES_PASSWORD: ${POSTGRES_READER_PASSWORD:?POSTGRES_READER_PASSWORD must be set in production}
       CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS must be set in production}
+      API_ALLOWED_HOSTS: ${API_ALLOWED_HOSTS:?API_ALLOWED_HOSTS must be set in production}
+      AUTH_ENABLED: "true"
+      API_AUTH_SECRET: ${API_AUTH_SECRET:?API_AUTH_SECRET must be set in production}
+      API_KEYS: ${API_KEYS:-}
+      AUTH_USERS: ${AUTH_USERS:-}
+      RATE_LIMIT_ENABLED: "true"
+      RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-120}
+      RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
+      RATE_LIMIT_AUTH_REQUESTS: ${RATE_LIMIT_AUTH_REQUESTS:-15}
+      RATE_LIMIT_FAILURE_POLICY: fail_closed
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in production}
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
@@ -50,7 +91,7 @@ services:
     cpus: 1.0
 
   web:
-    ports: !reset
+    ports: !override
       - "127.0.0.1:4173:4173"
     read_only: true
     tmpfs:
@@ -79,8 +120,8 @@ services:
       STREAMFORGE_ENV: production
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set in production}
-      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in production}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in production}
+      POSTGRES_USER: streamforge_writer
+      POSTGRES_PASSWORD: ${POSTGRES_WRITER_PASSWORD:?POSTGRES_WRITER_PASSWORD must be set in production}
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m

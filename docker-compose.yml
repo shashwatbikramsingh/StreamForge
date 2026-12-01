@@ -1,6 +1,6 @@
 # ==============================================================================
 # StreamForge — Local Development Docker Compose Stack
-# Canonical src/streamforge/ services + persistent KRaft Kafka & PostgreSQL 16
+# Canonical src/streamforge/ services + persistent KRaft Kafka, PostgreSQL 16, Redis 7
 # Production hardening override: docker compose -f docker-compose.yml -f docker-compose.prod.yml
 # ==============================================================================
 
@@ -36,8 +36,8 @@ services:
       test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:29092", "--list"]
       interval: 10s
       timeout: 5s
-      retries: 5
-      start_period: 20s
+      retries: 8
+      start_period: 30s
     logging:
       driver: json-file
       options:
@@ -72,7 +72,55 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # 3. Canonical FastAPI Analytics Service (src/streamforge/api)
+  # 2b. Idempotent Least-Privilege Role Provisioning (works on new & existing volumes)
+  db-init-roles:
+    image: postgres:16-alpine
+    container_name: streamforge-db-init-roles
+    restart: "no"
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-streamforge}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_WRITER_PASSWORD: ${POSTGRES_WRITER_PASSWORD:-sf_writer_dev_password}
+      POSTGRES_READER_PASSWORD: ${POSTGRES_READER_PASSWORD:-sf_reader_dev_password}
+    volumes:
+      - ./docker/provision-roles.sql:/provision-roles.sql:ro
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        psql -h postgres -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v ON_ERROR_STOP=1 \
+          -v writer_pw="$$POSTGRES_WRITER_PASSWORD" \
+          -v reader_pw="$$POSTGRES_READER_PASSWORD" \
+          -f /provision-roles.sql
+    networks:
+      - streamforge_internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # 2c. Redis 7 Distributed Rate Limiter & Revocation Store
+  redis:
+    image: redis:7-alpine
+    container_name: streamforge-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--maxmemory", "96mb", "--maxmemory-policy", "allkeys-lru"]
+    networks:
+      - streamforge_internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # 3. Canonical FastAPI Analytics Service (least-privilege streamforge_reader)
   api:
     build:
       context: .
@@ -88,17 +136,33 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:-streamforge}
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_USER: streamforge_reader
+      POSTGRES_PASSWORD: ${POSTGRES_READER_PASSWORD:-sf_reader_dev_password}
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       KAFKA_TOPIC_RIDES: ${KAFKA_TOPIC_RIDES:-streamforge.rides.v1}
       KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-streamforge-consumer-group}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:4173,http://localhost:3000}
+      API_ALLOWED_HOSTS: ${API_ALLOWED_HOSTS:-localhost,127.0.0.1,testserver,api,streamforge-api,*.localhost}
+      AUTH_ENABLED: ${AUTH_ENABLED:-false}
+      API_AUTH_SECRET: ${API_AUTH_SECRET:-}
+      API_KEYS: ${API_KEYS:-}
+      AUTH_USERS: ${AUTH_USERS:-}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-false}
+      RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-120}
+      RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
+      RATE_LIMIT_FAILURE_POLICY: ${RATE_LIMIT_FAILURE_POLICY:-fail_open}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     networks:
       - streamforge_internal
       - streamforge_edge
     depends_on:
       postgres:
+        condition: service_healthy
+      db-init-roles:
+        condition: service_completed_successfully
+      redis:
         condition: service_healthy
       kafka:
         condition: service_healthy
@@ -114,7 +178,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # 4. React Dashboard & Landing Page (Hardened Non-Root Nginx)
+  # 4. React Dashboard & Landing Page (Hardened Non-Root Nginx; zero embedded secrets)
   web:
     build:
       context: ./landing
@@ -168,7 +232,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # 6. Canonical Kafka Stream Consumer & Database Validator (src/streamforge/consumer)
+  # 6. Canonical Kafka Stream Consumer & Database Validator (least-privilege streamforge_writer)
   consumer:
     build:
       context: .
@@ -185,8 +249,8 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:-streamforge}
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_USER: streamforge_writer
+      POSTGRES_PASSWORD: ${POSTGRES_WRITER_PASSWORD:-sf_writer_dev_password}
     networks:
       - streamforge_internal
     depends_on:
@@ -194,6 +258,8 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
+      db-init-roles:
+        condition: service_completed_successfully
     logging:
       driver: json-file
       options:

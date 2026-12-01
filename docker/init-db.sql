@@ -258,6 +258,42 @@ VALUES
 ON CONFLICT (metric_key) DO NOTHING;
 
 
+-- 5. DEFAULT LEAST-PRIVILEGE ROLES (Baseline; rotated/enforced by provision-roles.sql)
+-- =============================================================================
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'streamforge_writer') THEN
+        CREATE ROLE streamforge_writer WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'streamforge_reader') THEN
+        CREATE ROLE streamforge_reader WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+    END IF;
+END $$;
+
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+
+-- NOTE: DELETE on processed_events is required solely for compensating batch
+-- rollback on terminal state conflicts in PostgresRepository.persist_events_batch().
+GRANT USAGE ON SCHEMA public TO streamforge_writer;
+GRANT SELECT, INSERT, DELETE ON TABLE processed_events TO streamforge_writer;
+GRANT SELECT, INSERT, UPDATE ON TABLE rides TO streamforge_writer;
+GRANT SELECT, INSERT ON TABLE dead_letter_events TO streamforge_writer;
+GRANT SELECT, INSERT, UPDATE ON TABLE pipeline_counters TO streamforge_writer;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO streamforge_writer;
+
+GRANT USAGE ON SCHEMA public TO streamforge_reader;
+GRANT SELECT ON TABLE processed_events, rides, dead_letter_events, pipeline_counters TO streamforge_reader;
+
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO streamforge_reader;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE ON TABLES TO streamforge_writer;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO streamforge_writer;
+
+
 -- =============================================================================
 -- END OF STREAMFORGE DATABASE SCHEMA
 -- =============================================================================
