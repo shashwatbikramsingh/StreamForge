@@ -1,0 +1,25 @@
+title = "StreamForge Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Exclude local untracked build artifacts/venv and narrow UI showcase non-secret identifiers"
+paths = [
+  '''(?:^|/)landing/(?:dist|node_modules)/''',
+  '''(?:^|/)\.venv/''',
+]
+
+[[rules]]
+id = "generic-api-key"
+
+[rules.allowlist]
+description = "Allow synthetic non-secret UI showcase field values in UseCasesAndReliability.tsx"
+condition = "AND"
+paths = [
+  '''(?:^|/)landing/src/components/UseCasesAndReliability\.tsx$''',
+]
+regexes = [
+  '''idem_8f99a0b1''',
+  '''imei_86194205''',
+]
