@@ -1,11 +1,17 @@
+# ==============================================================================
+# StreamForge — Local Development Docker Compose Stack
+# Canonical src/streamforge/ services + persistent KRaft Kafka & PostgreSQL 16
+# Production hardening override: docker compose -f docker-compose.yml -f docker-compose.prod.yml
+# ==============================================================================
+
 services:
-  # 1. Apache Kafka KRaft Broker (Zero ZooKeeper)
+  # 1. Apache Kafka KRaft Broker (Zero ZooKeeper, Persistent Volume)
   kafka:
     image: confluentinc/cp-kafka:7.6.0
     container_name: streamforge-kafka
+    restart: unless-stopped
     ports:
       - "9092:9092"
-      - "9094:9094"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT'
@@ -14,101 +20,192 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_NUM_PARTITIONS: 3
       KAFKA_PROCESS_ROLES: 'broker,controller'
       KAFKA_CONTROLLER_QUORUM_VOTERS: '1@kafka:29093'
       KAFKA_LISTENERS: 'PLAINTEXT://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093,PLAINTEXT_HOST://0.0.0.0:9092'
       KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT'
       KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
-      KAFKA_LOG_DIRS: '/tmp/kraft-combined-logs'
+      KAFKA_LOG_DIRS: '/var/lib/kafka/data'
       CLUSTER_ID: 'MkU3OEVBNTgwQzExMTgyNw=='
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - streamforge_internal
     healthcheck:
-      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:29092", "--list"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   # 2. PostgreSQL 16 Data Store
   postgres:
     image: postgres:16-alpine
     container_name: streamforge-postgres
+    restart: unless-stopped
     ports:
       - "5432:5432"
     environment:
-      POSTGRES_DB: streamforge
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-streamforge}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
     volumes:
       - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
       - postgres_data:/var/lib/postgresql/data
+    networks:
+      - streamforge_internal
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d streamforge"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-streamforge}"]
       interval: 5s
       timeout: 5s
       retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
-  # 3. FastAPI Telemetry & Metrics Service
+  # 3. Canonical FastAPI Analytics Service (src/streamforge/api)
   api:
     build:
-      context: ./backend
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: docker/Dockerfile
+      target: api
     container_name: streamforge-api
+    restart: unless-stopped
     ports:
       - "8000:8000"
     environment:
-      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/streamforge
+      STREAMFORGE_ENV: ${STREAMFORGE_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-streamforge}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
-      CORS_ORIGINS: "http://localhost:5173,http://localhost:4173,http://localhost:3000"
+      KAFKA_TOPIC_RIDES: ${KAFKA_TOPIC_RIDES:-streamforge.rides.v1}
+      KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-streamforge-consumer-group}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:4173,http://localhost:3000}
+    networks:
+      - streamforge_internal
+      - streamforge_edge
     depends_on:
       postgres:
         condition: service_healthy
       kafka:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
-  # 4. React Landing & Dashboard Preview
+  # 4. React Dashboard & Landing Page (Hardened Non-Root Nginx)
   web:
     build:
       context: ./landing
       dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
     container_name: streamforge-web
+    restart: unless-stopped
     ports:
       - "4173:4173"
-    environment:
-      VITE_API_BASE_URL: http://localhost:8000
+    networks:
+      - streamforge_edge
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4173/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
-  # 5. Synthetic Event Generator & Kafka Producer
+  # 5. Canonical Synthetic Event Generator & Kafka Producer (src/streamforge/producer)
   generator:
     build:
-      context: ./generator
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: docker/Dockerfile
+      target: producer
     container_name: streamforge-generator
+    restart: unless-stopped
     environment:
+      STREAMFORGE_ENV: ${STREAMFORGE_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
-      TOPIC_NAME: ride-events
-      EVENTS_PER_SECOND: "5.0"
-      ENABLE_ANOMALIES: "true"
+      KAFKA_TOPIC_RIDES: ${KAFKA_TOPIC_RIDES:-streamforge.rides.v1}
+      EVENTS_PER_SECOND: ${EVENTS_PER_SECOND:-5.0}
+      ENABLE_ANOMALIES: ${ENABLE_ANOMALIES:-true}
+    networks:
+      - streamforge_internal
     depends_on:
       kafka:
         condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
-  # 6. Kafka Stream Consumer & Database Validator
+  # 6. Canonical Kafka Stream Consumer & Database Validator (src/streamforge/consumer)
   consumer:
     build:
-      context: ./consumer
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: docker/Dockerfile
+      target: consumer
     container_name: streamforge-consumer
+    restart: unless-stopped
     environment:
+      STREAMFORGE_ENV: ${STREAMFORGE_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
-      TOPIC_NAME: ride-events
-      CONSUMER_GROUP: streamforge-consumers
-      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/streamforge
+      KAFKA_TOPIC_RIDES: ${KAFKA_TOPIC_RIDES:-streamforge.rides.v1}
+      KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-streamforge-consumer-group}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-streamforge}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    networks:
+      - streamforge_internal
     depends_on:
       kafka:
         condition: service_healthy
       postgres:
         condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   postgres_data:
+  kafka_data:
 
+networks:
+  streamforge_internal:
+    driver: bridge
+  streamforge_edge:
+    driver: bridge

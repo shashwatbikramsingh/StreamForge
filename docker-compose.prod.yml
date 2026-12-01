@@ -1,0 +1,96 @@
+# ==============================================================================
+# StreamForge — Production Docker Compose Override
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# Enforces:
+# - No public host port bindings for Kafka or PostgreSQL
+# - Internal-only Docker network for data/streaming services
+# - Loopback-only edge bindings until M4 auth/rate-limiting & M7 TLS ingress
+# - Mandatory environment secrets (fails fast if unset)
+# - Resource limits, read-only root filesystems, and no-new-privileges
+# ==============================================================================
+
+services:
+  kafka:
+    ports: !reset []
+    environment:
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT'
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://kafka:29092'
+      KAFKA_LISTENERS: 'PLAINTEXT://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093'
+    mem_limit: 1536m
+    cpus: 1.5
+
+  postgres:
+    ports: !reset []
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set in production}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in production}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in production}
+    mem_limit: 1024m
+    cpus: 1.0
+
+  api:
+    ports: !reset
+      - "127.0.0.1:8000:8000"
+    environment:
+      STREAMFORGE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set in production}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in production}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in production}
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS must be set in production}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+
+  web:
+    ports: !reset
+      - "127.0.0.1:4173:4173"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+
+  generator:
+    environment:
+      STREAMFORGE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      ENABLE_ANOMALIES: "false"
+      EVENTS_PER_SECOND: ${EVENTS_PER_SECOND:-5.0}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+
+  consumer:
+    environment:
+      STREAMFORGE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set in production}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in production}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in production}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+
+networks:
+  streamforge_internal:
+    internal: true
+  streamforge_edge:
+    driver: bridge

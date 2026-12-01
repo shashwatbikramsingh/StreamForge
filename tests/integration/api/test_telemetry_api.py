@@ -7,25 +7,29 @@ real PostgreSQL tables and KRaft broker connectivity.
 from __future__ import annotations
 
 import json
+import os
 import urllib.request
 import urllib.error
 import pytest
 
-API_BASE_URL = "http://localhost:8000"
+API_BASE_URL = os.getenv("LEGACY_TELEMETRY_API_URL", "http://localhost:8000")
 
 
 def _is_api_reachable() -> bool:
-    """Helper to check if the API container is running and responding."""
+    """Return True only when the legacy telemetry service ('streamforge-api') is running."""
     try:
         with urllib.request.urlopen(f"{API_BASE_URL}/health/live", timeout=2.0) as res:
-            return res.status == 200
+            if res.status != 200:
+                return False
+            data = json.loads(res.read().decode("utf-8"))
+            return data.get("service") == "streamforge-api"
     except Exception:
         return False
 
 
 pytestmark = pytest.mark.skipif(
     not _is_api_reachable(),
-    reason="StreamForge FastAPI telemetry service is not reachable at http://localhost:8000",
+    reason=f"Legacy StreamForge telemetry service ('streamforge-api') is not reachable at {API_BASE_URL}",
 )
 
 

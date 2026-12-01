@@ -4,7 +4,11 @@ from typing import Any
 import pytest
 
 from streamforge.producer.generator import RideEventGenerator
-from streamforge.producer.runner import run_pipeline, ProducerRunResult
+from streamforge.producer.runner import (
+    run_pipeline,
+    run_continuous_pipeline,
+    ProducerRunResult,
+)
 
 
 class FakePublisher:
@@ -86,3 +90,37 @@ def test_runner_invalid_parameters_rejected():
 
     with pytest.raises(ValueError, match="events_per_second must be positive"):
         run_pipeline(events_per_second=float("nan"))
+
+
+def test_continuous_runner_dry_run_finite_rides():
+    """Verify continuous runner produces ride lifecycles and exits cleanly on max_rides."""
+    result = run_continuous_pipeline(
+        events_per_second=1000.0,
+        seed=42,
+        dry_run=True,
+        enable_anomalies=False,
+        max_rides=3,
+    )
+
+    assert result.succeeded is True
+    assert result.rides_requested == 3
+    assert result.events_generated >= 6
+    assert result.dry_run_count == result.events_generated
+    assert result.outstanding_count == 0
+
+
+def test_continuous_runner_honors_stop_event():
+    """Verify continuous runner exits immediately when stop_event is set."""
+    import threading
+
+    stop_event = threading.Event()
+    stop_event.set()
+    result = run_continuous_pipeline(
+        events_per_second=100.0,
+        dry_run=True,
+        stop_event=stop_event,
+    )
+
+    assert result.succeeded is True
+    assert result.rides_requested == 0
+    assert result.events_generated == 0
