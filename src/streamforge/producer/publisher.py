@@ -1,10 +1,13 @@
 """StreamForge Kafka publisher using confluent-kafka."""
 
+import inspect
 import json
 import logging
 import math
 import time
 from typing import Any, Callable, Optional, Dict
+
+from opentelemetry.trace import SpanKind
 
 try:
     from confluent_kafka import Producer as KafkaProducer
@@ -13,6 +16,15 @@ except ImportError:
 
 from streamforge.config.settings import Settings, get_settings
 from streamforge.events.schemas import RideEvent
+from streamforge.telemetry.context import (
+    bind_telemetry_context,
+    correlation_id_var,
+    generate_correlation_id,
+    inject_kafka_headers,
+    sanitize_correlation_id,
+)
+from streamforge.telemetry.metrics import get_metrics
+from streamforge.telemetry.tracing import trace_span
 
 logger = logging.getLogger(__name__)
 
@@ -74,13 +86,40 @@ class EventPublisher:
                 )
                 self.dry_run = True
 
+    def _producer_accepts_headers(self) -> bool:
+        if self._producer is None:
+            return False
+        produce_fn = getattr(self._producer, "produce", None)
+        if produce_fn is None:
+            return False
+        if type(self._producer).__name__ == "Producer":
+            return True
+        try:
+            sig = inspect.signature(produce_fn)
+            return any(
+                name == "headers" or param.kind == inspect.Parameter.VAR_KEYWORD
+                for name, param in sig.parameters.items()
+            )
+        except (TypeError, ValueError):
+            return False
+
     def _default_delivery_callback(self, err: Optional[Exception], msg: Any) -> None:
         """Internal callback invoked on broker ACK or failure."""
+        metrics = get_metrics()
+        topic_name = self.settings.kafka_topic_rides
+        if msg is not None and hasattr(msg, "topic"):
+            try:
+                topic_name = msg.topic() or topic_name
+            except Exception:
+                pass
+
         if err is not None:
             self.failed_count += 1
+            metrics.producer_events_failed_total.labels(topic=topic_name, reason="broker_error").inc()
             logger.error("Kafka message delivery failed: %s", err)
         else:
             self.acknowledged_count += 1
+            metrics.producer_events_acknowledged_total.labels(topic=topic_name).inc()
             logger.debug(
                 "Event delivered to topic %s [%s] @ offset %s",
                 getattr(msg, "topic", lambda: "unknown")(),
@@ -100,55 +139,113 @@ class EventPublisher:
         key_bytes: bytes,
         payload_bytes: bytes,
         event_id: str,
+        ride_id: Optional[str] = None,
+        event_type: str = "unknown",
+        correlation_id: Optional[str] = None,
     ) -> bool:
         """Internal worker method handling local queue enqueue, BufferError, and backpressure."""
         self.last_published_event_id = event_id
+        metrics = get_metrics()
+        corr = (
+            sanitize_correlation_id(correlation_id)
+            or correlation_id_var.get()
+            or generate_correlation_id()
+        )
+        t_pub_start = time.perf_counter()
 
-        if self.dry_run:
-            self.enqueued_count += 1
-            self.published_count += 1
-            self.acknowledged_count += 1
-            self.dry_run_count += 1
-            logger.info("[Dry-Run] Published event %s to topic %s", event_id, topic)
-            if self.delivery_callback:
-                try:
-                    self.delivery_callback(None, None)
-                except Exception as cb_err:
-                    logger.exception("Error executing delivery callback in dry-run: %s", cb_err)
-            return True
-
-        deadline = time.time() + self.queue_wait_timeout_seconds
-        while True:
-            try:
-                self._producer.produce(
-                    topic=topic,
-                    key=key_bytes,
-                    value=payload_bytes,
-                    on_delivery=self._default_delivery_callback,
-                )
-                # Poll triggers delivery callbacks for previously queued messages
-                self._producer.poll(0)
-                self.enqueued_count += 1
-                self.published_count += 1
-                return True
-            except BufferError:
-                # Queue full backpressure: poll to drain callbacks and wait for buffer capacity
-                logger.warning("Producer queue full. Polling to drain buffer...")
-                self._producer.poll(self.poll_interval_seconds)
-                if time.time() >= deadline:
-                    self.failed_count += 1
-                    logger.error(
-                        "Producer queue remained full for %s seconds. Event %s dropped.",
-                        self.queue_wait_timeout_seconds,
-                        event_id,
+        with bind_telemetry_context(
+            correlation_id=corr,
+            event_id=event_id,
+            ride_id=ride_id,
+            topic=topic,
+        ):
+            with trace_span(
+                "kafka.produce",
+                kind=SpanKind.PRODUCER,
+                attributes={
+                    "messaging.system": "kafka",
+                    "messaging.destination.name": topic,
+                    "event_id": event_id,
+                    "ride_id": ride_id,
+                    "correlation_id": corr,
+                    "event_type": event_type,
+                },
+            ):
+                if self.dry_run:
+                    self.enqueued_count += 1
+                    self.published_count += 1
+                    self.acknowledged_count += 1
+                    self.dry_run_count += 1
+                    metrics.producer_events_enqueued_total.labels(topic=topic, event_type=event_type).inc()
+                    metrics.producer_events_acknowledged_total.labels(topic=topic).inc()
+                    metrics.producer_publish_duration_seconds.labels(topic=topic).observe(
+                        max(0.0, time.perf_counter() - t_pub_start)
                     )
-                    return False
-            except Exception as e:
-                self.failed_count += 1
-                logger.error("Exception producing event %s: %s", event_id, e)
-                return False
+                    logger.info("[Dry-Run] Published event %s to topic %s", event_id, topic)
+                    if self.delivery_callback:
+                        try:
+                            self.delivery_callback(None, None)
+                        except Exception as cb_err:
+                            logger.exception("Error executing delivery callback in dry-run: %s", cb_err)
+                    return True
 
-    def publish(self, event: RideEvent, topic: Optional[str] = None) -> bool:
+                headers = inject_kafka_headers(
+                    correlation_id=corr,
+                    event_id=event_id,
+                    ride_id=ride_id,
+                )
+                use_headers = self._producer_accepts_headers()
+
+                deadline = time.time() + self.queue_wait_timeout_seconds
+                while True:
+                    try:
+                        produce_kwargs: Dict[str, Any] = {
+                            "topic": topic,
+                            "key": key_bytes,
+                            "value": payload_bytes,
+                            "on_delivery": self._default_delivery_callback,
+                        }
+                        if use_headers:
+                            produce_kwargs["headers"] = headers
+                        self._producer.produce(**produce_kwargs)
+                        # Poll triggers delivery callbacks for previously queued messages
+                        self._producer.poll(0)
+                        self.enqueued_count += 1
+                        self.published_count += 1
+                        metrics.producer_events_enqueued_total.labels(topic=topic, event_type=event_type).inc()
+                        metrics.producer_publish_duration_seconds.labels(topic=topic).observe(
+                            max(0.0, time.perf_counter() - t_pub_start)
+                        )
+                        return True
+                    except BufferError:
+                        # Queue full backpressure: poll to drain callbacks and wait for buffer capacity
+                        logger.warning("Producer queue full. Polling to drain buffer...")
+                        self._producer.poll(self.poll_interval_seconds)
+                        if time.time() >= deadline:
+                            self.failed_count += 1
+                            metrics.producer_events_failed_total.labels(
+                                topic=topic, reason="buffer_timeout"
+                            ).inc()
+                            logger.error(
+                                "Producer queue remained full for %s seconds. Event %s dropped.",
+                                self.queue_wait_timeout_seconds,
+                                event_id,
+                            )
+                            return False
+                    except Exception as e:
+                        self.failed_count += 1
+                        metrics.producer_events_failed_total.labels(
+                            topic=topic, reason="produce_exception"
+                        ).inc()
+                        logger.error("Exception producing event %s: %s", event_id, e)
+                        return False
+
+    def publish(
+        self,
+        event: RideEvent,
+        topic: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+    ) -> bool:
         """
         Publish a validated RideEvent to Kafka.
         Uses event.ride_id as partition key to ensure all events for a given ride
@@ -163,6 +260,9 @@ class EventPublisher:
             key_bytes=key_bytes,
             payload_bytes=payload_bytes,
             event_id=event.event_id,
+            ride_id=event.ride_id,
+            event_type=event.event_type.value,
+            correlation_id=correlation_id,
         )
 
     def publish_raw_test_record(
@@ -170,6 +270,7 @@ class EventPublisher:
         raw_payload: Dict[str, Any],
         key: Optional[str] = None,
         topic: Optional[str] = None,
+        correlation_id: Optional[str] = None,
     ) -> bool:
         """
         Development/test-only method for publishing intentionally malformed JSON records
@@ -191,6 +292,9 @@ class EventPublisher:
             key_bytes=key_bytes,
             payload_bytes=payload_bytes,
             event_id=event_id,
+            ride_id=key_str if key_str != "MALFORMED_KEY" else None,
+            event_type="malformed",
+            correlation_id=correlation_id,
         )
 
     def flush(self, timeout_seconds: float = 5.0) -> int:

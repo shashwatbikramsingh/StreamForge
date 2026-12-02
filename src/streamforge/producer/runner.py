@@ -24,6 +24,13 @@ from streamforge.events.schemas import (
 )
 from streamforge.producer.generator import RideEventGenerator
 from streamforge.producer.publisher import EventPublisher
+from streamforge.telemetry import (
+    bind_telemetry_context,
+    configure_structured_logging,
+    configure_tracing,
+    generate_correlation_id,
+    start_worker_metrics_server,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -89,11 +96,17 @@ def run_pipeline(
             else False
         )
         trace = gen.generate_full_ride_lifecycle(simulate_cancellation=should_cancel)
+        ride_correlation_id = generate_correlation_id()
 
         abort_due_to_enqueue_failure = False
         for event in trace:
             events_generated += 1
-            ok = pub.publish(event, topic=topic) if topic else pub.publish(event)
+            with bind_telemetry_context(
+                correlation_id=ride_correlation_id,
+                event_id=getattr(event, "event_id", None),
+                ride_id=getattr(event, "ride_id", None),
+            ):
+                ok = pub.publish(event, topic=topic) if topic else pub.publish(event)
             if not ok:
                 enqueue_rejections += 1
                 logger.error(
@@ -302,39 +315,52 @@ def run_continuous_pipeline(
                             currency="INR",
                         ),
                     )
-            return evt, None, False
+            return evt, None, False, state.get("correlation_id")
 
         req_event, distance = gen.generate_ride_requested(base_time=occurred)
         req_event = req_event.model_copy(update={"produced_at": now})
+        ride_corr = generate_correlation_id()
         active_rides[req_event.ride_id] = {
             "distance": distance,
             "driver_id": None,
             "step": RideEventType.REQUESTED,
+            "correlation_id": ride_corr,
         }
-        return req_event, None, True
+        return req_event, None, True, ride_corr
 
     try:
         while not shutdown_event.is_set():
             if max_rides is not None and rides_requested >= max_rides and not active_rides:
                 break
 
-            evt, malformed_record, started_new_ride = _next_realtime_event()
+            res_tuple = _next_realtime_event()
+            if len(res_tuple) == 4:
+                evt, malformed_record, started_new_ride, ride_corr = res_tuple
+            else:
+                evt, malformed_record, started_new_ride = res_tuple
+                ride_corr = generate_correlation_id()
             if started_new_ride:
                 rides_requested += 1
 
             events_generated += 1
             if malformed_record is not None:
-                ok = (
-                    pub.publish_raw_test_record(malformed_record, topic=topic)
-                    if topic
-                    else pub.publish_raw_test_record(malformed_record)
-                )
+                with bind_telemetry_context(correlation_id=ride_corr or generate_correlation_id()):
+                    ok = (
+                        pub.publish_raw_test_record(malformed_record, topic=topic)
+                        if topic
+                        else pub.publish_raw_test_record(malformed_record)
+                    )
             else:
                 assert evt is not None
                 recent_events.append(evt)
                 if len(recent_events) > 200:
                     recent_events.pop(0)
-                ok = pub.publish(evt, topic=topic) if topic else pub.publish(evt)
+                with bind_telemetry_context(
+                    correlation_id=ride_corr or generate_correlation_id(),
+                    event_id=evt.event_id,
+                    ride_id=evt.ride_id,
+                ):
+                    ok = pub.publish(evt, topic=topic) if topic else pub.publish(evt)
 
             if not ok:
                 enqueue_rejections += 1
@@ -417,13 +443,24 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    logging.basicConfig(
-        level=getattr(logging, args.log_level.upper(), logging.INFO),
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    configure_structured_logging(
+        service_name=settings.otel_service_name or "streamforge-producer",
+        level=args.log_level,
+        json_format=settings.log_json,
     )
+    if settings.otel_enabled:
+        configure_tracing(
+            service_name=settings.otel_service_name or "streamforge-producer",
+            environment=settings.environment,
+            otlp_endpoint=settings.otel_exporter_otlp_endpoint,
+        )
 
     if args.continuous:
         stop_event = threading.Event()
+        metrics_server = None
+        if settings.metrics_enabled:
+            metrics_port = int(os.getenv("METRICS_PORT", "9102"))
+            metrics_server = start_worker_metrics_server(port=metrics_port)
 
         def _handle_signal(signum: int, _frame: Any) -> None:
             logger.info("Received signal %s; initiating graceful producer shutdown...", signum)
@@ -439,14 +476,18 @@ def main() -> None:
             args.enable_anomalies,
             args.dry_run,
         )
-        result = run_continuous_pipeline(
-            events_per_second=args.rate,
-            seed=args.seed,
-            dry_run=args.dry_run,
-            topic=args.topic,
-            enable_anomalies=args.enable_anomalies,
-            stop_event=stop_event,
-        )
+        try:
+            result = run_continuous_pipeline(
+                events_per_second=args.rate,
+                seed=args.seed,
+                dry_run=args.dry_run,
+                topic=args.topic,
+                enable_anomalies=args.enable_anomalies,
+                stop_event=stop_event,
+            )
+        finally:
+            if metrics_server is not None:
+                metrics_server.stop()
     else:
         print(
             f"[*] Starting StreamForge Producer Runner (rides={args.rides}, rate={args.rate}/s, dry_run={args.dry_run})"

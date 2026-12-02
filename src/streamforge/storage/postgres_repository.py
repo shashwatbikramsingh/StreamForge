@@ -12,8 +12,10 @@ import json
 import logging
 from datetime import datetime, timezone
 from decimal import Decimal
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from opentelemetry.trace import SpanKind
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
@@ -36,6 +38,8 @@ from streamforge.storage.repository import (
     EventRepository,
 )
 from streamforge.storage.retry import DatabaseRetryPolicy
+from streamforge.telemetry.metrics import get_metrics
+from streamforge.telemetry.tracing import trace_span
 
 logger = logging.getLogger(__name__)
 
@@ -211,19 +215,38 @@ class PostgresRepository(EventRepository):
                 if hasattr(conn, "read_only"):
                     conn.read_only = orig
 
+    def get_pool_stats(self) -> Optional[Dict[str, Any]]:
+        """Return safe connection pool statistics without exposing DSN credentials."""
+        if self._pool is None or getattr(self._pool, "closed", True):
+            return None
+        if hasattr(self._pool, "get_stats"):
+            try:
+                return dict(self._pool.get_stats())
+            except Exception:
+                return None
+        return None
+
     def ping(self, timeout_seconds: float = 2.0) -> bool:
         """
         Public health-check probe to verify active database connectivity.
         Executes a fast SELECT 1 query against the connection pool.
         Returns True if database is healthy and reachable, False otherwise.
         """
+        t0 = time.perf_counter()
+        metrics = get_metrics()
         try:
             with self.connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute("SELECT 1;")
                     row = cur.fetchone()
+                    metrics.postgres_query_duration_seconds.labels(operation="ping").observe(
+                        max(0.0, time.perf_counter() - t0)
+                    )
                     return row is not None
         except Exception as exc:
+            metrics.postgres_query_duration_seconds.labels(operation="ping").observe(
+                max(0.0, time.perf_counter() - t0)
+            )
             logger.warning("Database ping health check failed: %s", exc)
             return False
 
@@ -273,14 +296,32 @@ class PostgresRepository(EventRepository):
         if source_partition < 0 or source_offset < 0:
             raise ValueError("Kafka partition and offset must be non-negative.")
 
-        return self._retry_policy.execute(
-            self._persist_event_and_projection_transaction,
-            event=event,
-            ingested_at=ingested_at,
-            source_topic=source_topic,
-            source_partition=source_partition,
-            source_offset=source_offset,
-        )
+        t0 = time.perf_counter()
+        try:
+            with trace_span(
+                "db.persist_event_and_projection",
+                kind=SpanKind.CLIENT,
+                attributes={
+                    "db.system": "postgresql",
+                    "event_id": event.event_id,
+                    "ride_id": event.ride_id,
+                    "kafka.topic": source_topic,
+                    "kafka.partition": source_partition,
+                    "kafka.offset": source_offset,
+                },
+            ):
+                return self._retry_policy.execute(
+                    self._persist_event_and_projection_transaction,
+                    event=event,
+                    ingested_at=ingested_at,
+                    source_topic=source_topic,
+                    source_partition=source_partition,
+                    source_offset=source_offset,
+                )
+        finally:
+            get_metrics().postgres_query_duration_seconds.labels(operation="persist_single").observe(
+                max(0.0, time.perf_counter() - t0)
+            )
 
     def _persist_event_and_projection_transaction(
         self,
@@ -408,7 +449,18 @@ class PostgresRepository(EventRepository):
             if item.source_partition < 0 or item.source_offset < 0:
                 raise ValueError("Kafka partition and offset must be non-negative.")
 
-        return self._retry_policy.execute(self._persist_events_batch_transaction, items)
+        t0 = time.perf_counter()
+        try:
+            with trace_span(
+                "db.persist_events_batch",
+                kind=SpanKind.CLIENT,
+                attributes={"db.system": "postgresql", "batch_size": len(items)},
+            ):
+                return self._retry_policy.execute(self._persist_events_batch_transaction, items)
+        finally:
+            get_metrics().postgres_query_duration_seconds.labels(operation="persist_batch").observe(
+                max(0.0, time.perf_counter() - t0)
+            )
 
     def _persist_events_batch_transaction(
         self,
@@ -819,7 +871,23 @@ class PostgresRepository(EventRepository):
                         ride_id=ride_id,
                     )
 
-        return self._retry_policy.execute(_execute_dlq)
+        t0 = time.perf_counter()
+        try:
+            with trace_span(
+                "db.insert_dead_letter",
+                kind=SpanKind.CLIENT,
+                attributes={
+                    "db.system": "postgresql",
+                    "failure_category": failure_category,
+                    "event_id": event_id,
+                    "ride_id": ride_id,
+                },
+            ):
+                return self._retry_policy.execute(_execute_dlq)
+        finally:
+            get_metrics().postgres_query_duration_seconds.labels(operation="insert_dlq").observe(
+                max(0.0, time.perf_counter() - t0)
+            )
 
     def increment_counter(self, counter_name: str, delta: int = 1) -> int:
         """Atomically increment a persistent pipeline counter."""

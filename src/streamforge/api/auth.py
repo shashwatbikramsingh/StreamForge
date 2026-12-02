@@ -24,6 +24,7 @@ from fastapi import Depends, HTTPException, Request, status
 import jwt
 
 from streamforge.config.settings import Settings, get_settings
+from streamforge.telemetry.metrics import get_metrics
 
 logger = logging.getLogger("streamforge.api.auth")
 
@@ -262,15 +263,26 @@ class AuthService:
             return
         now = int(time.time())
         ttl = max(60, (exp - now) if exp else self.settings.auth_session_ttl_seconds)
+        metrics = get_metrics()
 
         if self.requires_distributed_revocation:
             if self.redis_client is None:
+                metrics.redis_operations_total.labels(operation="revocation_write", status="error").inc()
                 raise RevocationBackendUnavailableError(
                     "Distributed token revocation backend unavailable: Redis client is not initialized."
                 )
+            t0 = time.perf_counter()
             try:
                 self.redis_client.setex(f"sf:revoked:{jti}", ttl, "1")
+                metrics.redis_operations_total.labels(operation="revocation_write", status="ok").inc()
+                metrics.redis_operation_duration_seconds.labels(operation="revocation_write").observe(
+                    max(0.0, time.perf_counter() - t0)
+                )
             except Exception as exc:
+                metrics.redis_operations_total.labels(operation="revocation_write", status="error").inc()
+                metrics.redis_operation_duration_seconds.labels(operation="revocation_write").observe(
+                    max(0.0, time.perf_counter() - t0)
+                )
                 logger.error("Failed to record token revocation in Redis (%s): %s", self.settings.environment, exc)
                 raise RevocationBackendUnavailableError(
                     "Distributed token revocation backend unavailable."
@@ -280,20 +292,38 @@ class AuthService:
         # Development/test fallback: process-local revocation plus best-effort Redis write
         self._revoked_jtis[jti] = now + ttl
         if self.redis_client is not None:
+            t0 = time.perf_counter()
             try:
                 self.redis_client.setex(f"sf:revoked:{jti}", ttl, "1")
+                metrics.redis_operations_total.labels(operation="revocation_write", status="ok").inc()
+                metrics.redis_operation_duration_seconds.labels(operation="revocation_write").observe(
+                    max(0.0, time.perf_counter() - t0)
+                )
             except Exception as exc:
+                metrics.redis_operations_total.labels(operation="revocation_write", status="error").inc()
                 logger.warning("Failed to record token revocation in Redis (dev/test fallback active): %s", exc)
 
     def _is_revoked(self, jti: str) -> bool:
+        metrics = get_metrics()
         if self.requires_distributed_revocation:
             if self.redis_client is None:
+                metrics.redis_operations_total.labels(operation="revocation_check", status="error").inc()
                 raise RevocationBackendUnavailableError(
                     "Distributed token revocation check unavailable: Redis client is not initialized."
                 )
+            t0 = time.perf_counter()
             try:
-                return bool(self.redis_client.exists(f"sf:revoked:{jti}"))
+                revoked = bool(self.redis_client.exists(f"sf:revoked:{jti}"))
+                metrics.redis_operations_total.labels(operation="revocation_check", status="ok").inc()
+                metrics.redis_operation_duration_seconds.labels(operation="revocation_check").observe(
+                    max(0.0, time.perf_counter() - t0)
+                )
+                return revoked
             except Exception as exc:
+                metrics.redis_operations_total.labels(operation="revocation_check", status="error").inc()
+                metrics.redis_operation_duration_seconds.labels(operation="revocation_check").observe(
+                    max(0.0, time.perf_counter() - t0)
+                )
                 logger.error("Redis revocation lookup failed in %s: %s", self.settings.environment, exc)
                 raise RevocationBackendUnavailableError(
                     "Distributed token revocation check unavailable."
@@ -307,9 +337,13 @@ class AuthService:
         if jti in self._revoked_jtis:
             return True
         if self.redis_client is not None:
+            t0 = time.perf_counter()
             try:
-                return bool(self.redis_client.exists(f"sf:revoked:{jti}"))
+                revoked = bool(self.redis_client.exists(f"sf:revoked:{jti}"))
+                metrics.redis_operations_total.labels(operation="revocation_check", status="ok").inc()
+                return revoked
             except Exception as exc:
+                metrics.redis_operations_total.labels(operation="revocation_check", status="error").inc()
                 logger.warning("Redis revocation lookup failed in %s: %s", self.settings.environment, exc)
         return False
 

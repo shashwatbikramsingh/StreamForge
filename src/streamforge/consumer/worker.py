@@ -16,6 +16,7 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, List, Tuple, Set
+from opentelemetry.trace import SpanKind
 from streamforge.config.settings import Settings, get_settings
 from streamforge.events.deserializer import deserialize_kafka_value
 from streamforge.processor.engine import (
@@ -24,6 +25,13 @@ from streamforge.processor.engine import (
     RawMessageItem,
     BatchProcessResult,
 )
+from streamforge.telemetry.context import (
+    bind_telemetry_context,
+    extract_kafka_headers,
+    generate_correlation_id,
+)
+from streamforge.telemetry.metrics import get_metrics
+from streamforge.telemetry.tracing import trace_span
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +100,7 @@ class MockMessage:
         key: Optional[bytes],
         value: bytes,
         error: Optional[Exception] = None,
+        headers: Optional[Any] = None,
     ):
         self._topic = topic
         self._partition = partition
@@ -99,6 +108,7 @@ class MockMessage:
         self._key = key
         self._value = value
         self._error = error
+        self._headers = headers
 
     def topic(self) -> str:
         return self._topic
@@ -117,6 +127,9 @@ class MockMessage:
 
     def error(self) -> Optional[Exception]:
         return self._error
+
+    def headers(self) -> Optional[Any]:
+        return self._headers
 
 
 class StreamConsumerWorker:
@@ -220,6 +233,7 @@ class StreamConsumerWorker:
         offset: int = 0,
         key: Optional[bytes] = None,
         error: Optional[Exception] = None,
+        headers: Optional[Any] = None,
     ):
         """Inject a mock message into the queue for hermetic unit testing."""
         msg = MockMessage(
@@ -229,6 +243,7 @@ class StreamConsumerWorker:
             key=key,
             value=payload_bytes,
             error=error,
+            headers=headers,
         )
         self._in_memory_queue.append(msg)
 
@@ -389,65 +404,93 @@ class StreamConsumerWorker:
             logger.error("Consumer received error from Kafka broker: %s", err)
             raise RuntimeError(f"Kafka message error: {err}")
 
-        # STEP 1: Deserialize the Kafka message.
-        try:
-            deserialization_result = deserialize_kafka_value(
-                msg.value()
-            )
-            # STEP 2: Route according to deserialization outcome.
-            if deserialization_result.succeeded:
-                if deserialization_result.payload is None:
-                    raise RuntimeError(
-                        "Deserializer succeeded without producing a JSON object."
+        raw_hdrs = msg.headers() if hasattr(msg, "headers") and callable(msg.headers) else None
+        hdr_ctx = extract_kafka_headers(raw_hdrs)
+        corr_id = hdr_ctx["correlation_id"] or generate_correlation_id()
+
+        # STEP 1: Deserialize & process inside trace/correlation scope.
+        with bind_telemetry_context(
+            correlation_id=corr_id,
+            event_id=hdr_ctx.get("event_id"),
+            ride_id=hdr_ctx.get("ride_id"),
+            topic=msg.topic(),
+            partition=msg.partition(),
+            offset=msg.offset(),
+        ):
+            with trace_span(
+                "kafka.consume",
+                parent_context=hdr_ctx.get("otel_context"),
+                kind=SpanKind.CONSUMER,
+                attributes={
+                    "messaging.system": "kafka",
+                    "messaging.destination.name": msg.topic(),
+                    "messaging.kafka.partition": msg.partition(),
+                    "messaging.kafka.offset": msg.offset(),
+                    "correlation_id": corr_id,
+                },
+            ):
+                try:
+                    deserialization_result = deserialize_kafka_value(
+                        msg.value()
                     )
-                # Valid JSON object: perform semantic schema validation.
-                result = self.processor.process_raw_message(
-                    raw_message=deserialization_result.payload,
-                    source_partition=msg.partition(),
-                    source_offset=msg.offset(),
-                    source_topic=msg.topic(),
-                )
-            else:
-                # Invalid transport representation: write directly to DLQ.
-                result = self.processor.process_deserialization_failure(
-                    result=deserialization_result,
-                    source_topic=msg.topic(),
-                    source_partition=msg.partition(),
-                    source_offset=msg.offset(),
-                )
-            # STEP 3: Processing or quarantine completed successfully.
-            self.messages_processed += 1
+                    # STEP 2: Route according to deserialization outcome.
+                    if deserialization_result.succeeded:
+                        if deserialization_result.payload is None:
+                            raise RuntimeError(
+                                "Deserializer succeeded without producing a JSON object."
+                            )
+                        # Valid JSON object: perform semantic schema validation.
+                        result = self.processor.process_raw_message(
+                            raw_message=deserialization_result.payload,
+                            source_partition=msg.partition(),
+                            source_offset=msg.offset(),
+                            source_topic=msg.topic(),
+                        )
+                    else:
+                        # Invalid transport representation: write directly to DLQ.
+                        result = self.processor.process_deserialization_failure(
+                            result=deserialization_result,
+                            source_topic=msg.topic(),
+                            source_partition=msg.partition(),
+                            source_offset=msg.offset(),
+                        )
+                    # STEP 3: Processing or quarantine completed successfully.
+                    self.messages_processed += 1
 
-            # STEP 4: Commit only after repository operation succeeds.
-            t_commit_start = time.perf_counter()
-            self._commit_offset(msg)
-            t_commit_end = time.perf_counter()
-            commit_ms = max(0.0, (t_commit_end - t_commit_start) * 1000.0)
+                    # STEP 4: Commit only after repository operation succeeds.
+                    t_commit_start = time.perf_counter()
+                    self._commit_offset(msg)
+                    t_commit_end = time.perf_counter()
+                    commit_ms = max(0.0, (t_commit_end - t_commit_start) * 1000.0)
 
-            val_ms = getattr(self.processor, "last_validation_ms", 0.0)
-            db_ms = getattr(self.processor, "last_db_persist_ms", 0.0)
-            total_proc_ms = max(0.0, (time.perf_counter() - t_iter_start) * 1000.0)
+                    val_ms = getattr(self.processor, "last_validation_ms", 0.0)
+                    db_ms = getattr(self.processor, "last_db_persist_ms", 0.0)
+                    total_proc_ms = max(0.0, (time.perf_counter() - t_iter_start) * 1000.0)
 
-            self.last_stage_timing = StageTiming(
-                poll_ms=round(poll_ms, 3),
-                validation_ms=round(val_ms, 3),
-                db_persist_ms=round(db_ms, 3),
-                offset_commit_ms=round(commit_ms, 3),
-                total_processing_ms=round(total_proc_ms, 3),
-            )
-            return result
-        except Exception as e:
-            self._halted = True
-            self._halt_reason = (
-                f"Processing/commit failure at {msg.topic()} [{msg.partition()}] "
-                f"offset {msg.offset()}: {e}"
-            )
-            logger.error(
-                "Halting consumer worker due to unhandled processing/storage failure: %s",
-                self._halt_reason,
-                exc_info=True,
-            )
-            raise
+                    self.last_stage_timing = StageTiming(
+                        poll_ms=round(poll_ms, 3),
+                        validation_ms=round(val_ms, 3),
+                        db_persist_ms=round(db_ms, 3),
+                        offset_commit_ms=round(commit_ms, 3),
+                        total_processing_ms=round(total_proc_ms, 3),
+                    )
+                    metrics = get_metrics()
+                    metrics.record_stage_timing(self.last_stage_timing)
+                    metrics.consumer_halted.labels(topic=self.topic).set(0)
+                    return result
+                except Exception as e:
+                    self._halted = True
+                    self._halt_reason = (
+                        f"Processing/commit failure at {msg.topic()} [{msg.partition()}] "
+                        f"offset {msg.offset()}: {e}"
+                    )
+                    get_metrics().consumer_halted.labels(topic=self.topic).set(1)
+                    logger.error(
+                        "Halting consumer worker due to unhandled processing/storage failure: %s",
+                        self._halt_reason,
+                        exc_info=True,
+                    )
+                    raise
 
     def poll_and_process_batch(
         self,
@@ -541,10 +584,16 @@ class StreamConsumerWorker:
         if not valid_msgs:
             return None
 
-        # STEP 2: Convert Kafka messages into RawMessageItem objects
+        # STEP 2: Convert Kafka messages into RawMessageItem objects with header trace/correlation propagation
         raw_items: List[RawMessageItem] = []
+        first_hdr_ctx: Optional[Dict[str, Any]] = None
         for msg in valid_msgs:
             try:
+                raw_hdrs = msg.headers() if hasattr(msg, "headers") and callable(msg.headers) else None
+                hdr_ctx = extract_kafka_headers(raw_hdrs)
+                if first_hdr_ctx is None:
+                    first_hdr_ctx = hdr_ctx
+                corr_id = hdr_ctx.get("correlation_id") or generate_correlation_id()
                 deserialization_result = deserialize_kafka_value(msg.value())
                 if deserialization_result.succeeded:
                     raw_items.append(
@@ -553,6 +602,8 @@ class StreamConsumerWorker:
                             source_partition=msg.partition(),
                             source_offset=msg.offset(),
                             source_topic=msg.topic(),
+                            correlation_id=corr_id,
+                            trace_id=hdr_ctx.get("trace_id"),
                         )
                     )
                 else:
@@ -562,6 +613,8 @@ class StreamConsumerWorker:
                             source_partition=msg.partition(),
                             source_offset=msg.offset(),
                             source_topic=msg.topic(),
+                            correlation_id=corr_id,
+                            trace_id=hdr_ctx.get("trace_id"),
                         )
                     )
             except Exception as e:
@@ -569,67 +622,98 @@ class StreamConsumerWorker:
                 self._halt_reason = (
                     f"Fatal deserializer failure at {msg.topic()} [{msg.partition()}] offset {msg.offset()}: {e}"
                 )
+                get_metrics().consumer_halted.labels(topic=self.topic).set(1)
                 logger.error(self._halt_reason, exc_info=True)
                 raise
 
-        # STEP 3: Pass batch to StreamProcessor
-        try:
-            batch_result = self.processor.process_batch(raw_items)
-        except Exception as e:
-            self._halted = True
-            first_msg = valid_msgs[0]
-            last_msg = valid_msgs[-1]
-            self._halt_reason = (
-                f"Batch processing/storage failure for {len(valid_msgs)} messages "
-                f"(first: {first_msg.topic()} [{first_msg.partition()}] offset {first_msg.offset()}, "
-                f"last: {last_msg.topic()} [{last_msg.partition()}] offset {last_msg.offset()}): {e}"
-            )
-            logger.error(
-                "Halting consumer worker due to unhandled batch processing/storage failure: %s",
-                self._halt_reason,
-                exc_info=True,
-            )
-            raise
-
-        self.messages_processed += len(valid_msgs)
-
-        # STEP 4: Calculate highest delivered contiguous offsets per partition
-        target_offsets: Dict[Tuple[str, int], int] = {}
-        for msg in valid_msgs:
-            key = (msg.topic(), msg.partition())
-            next_off = msg.offset() + 1
-            if key not in target_offsets or next_off > target_offsets[key]:
-                target_offsets[key] = next_off
-
-        # STEP 5: Commit offsets only after durable persistence
-        t_commit_start = time.perf_counter()
-        try:
-            self._commit_batch_offsets(target_offsets, message_count=len(valid_msgs))
-        except Exception as e:
-            self._halted = True
-            self._halt_reason = f"Batch offset commit failure for partitions {list(target_offsets.keys())}: {e}"
-            logger.error(
-                "Halting consumer worker due to offset commit failure: %s",
-                self._halt_reason,
-                exc_info=True,
-            )
-            raise
-        t_commit_end = time.perf_counter()
-        commit_ms = max(0.0, (t_commit_end - t_commit_start) * 1000.0)
-
-        val_ms = getattr(self.processor, "last_validation_ms", 0.0)
-        db_ms = getattr(self.processor, "last_db_persist_ms", 0.0)
-        total_proc_ms = max(0.0, (time.perf_counter() - t_iter_start) * 1000.0)
-
-        self.last_stage_timing = StageTiming(
-            poll_ms=round(poll_ms, 3),
-            validation_ms=round(val_ms, 3),
-            db_persist_ms=round(db_ms, 3),
-            offset_commit_ms=round(commit_ms, 3),
-            total_processing_ms=round(total_proc_ms, 3),
+        batch_corr = (first_hdr_ctx or {}).get("correlation_id") or (
+            raw_items[0].correlation_id if raw_items else generate_correlation_id()
         )
+        batch_parent_ctx = (first_hdr_ctx or {}).get("otel_context")
 
-        return batch_result
+        with bind_telemetry_context(
+            correlation_id=batch_corr,
+            topic=self.topic,
+        ):
+            with trace_span(
+                "kafka.consume_batch",
+                parent_context=batch_parent_ctx,
+                kind=SpanKind.CONSUMER,
+                attributes={
+                    "messaging.system": "kafka",
+                    "messaging.destination.name": self.topic,
+                    "messaging.batch.message_count": len(valid_msgs),
+                    "correlation_id": batch_corr,
+                },
+            ):
+                # STEP 3: Pass batch to StreamProcessor
+                try:
+                    batch_result = self.processor.process_batch(raw_items)
+                except Exception as e:
+                    self._halted = True
+                    first_msg = valid_msgs[0]
+                    last_msg = valid_msgs[-1]
+                    self._halt_reason = (
+                        f"Batch processing/storage failure for {len(valid_msgs)} messages "
+                        f"(first: {first_msg.topic()} [{first_msg.partition()}] offset {first_msg.offset()}, "
+                        f"last: {last_msg.topic()} [{last_msg.partition()}] offset {last_msg.offset()}): {e}"
+                    )
+                    metrics = get_metrics()
+                    metrics.consumer_batches_total.labels(outcome="failed").inc()
+                    metrics.consumer_halted.labels(topic=self.topic).set(1)
+                    logger.error(
+                        "Halting consumer worker due to unhandled batch processing/storage failure: %s",
+                        self._halt_reason,
+                        exc_info=True,
+                    )
+                    raise
+
+                self.messages_processed += len(valid_msgs)
+
+                # STEP 4: Calculate highest delivered contiguous offsets per partition
+                target_offsets: Dict[Tuple[str, int], int] = {}
+                for msg in valid_msgs:
+                    key = (msg.topic(), msg.partition())
+                    next_off = msg.offset() + 1
+                    if key not in target_offsets or next_off > target_offsets[key]:
+                        target_offsets[key] = next_off
+
+                # STEP 5: Commit offsets only after durable persistence
+                t_commit_start = time.perf_counter()
+                try:
+                    self._commit_batch_offsets(target_offsets, message_count=len(valid_msgs))
+                except Exception as e:
+                    self._halted = True
+                    self._halt_reason = f"Batch offset commit failure for partitions {list(target_offsets.keys())}: {e}"
+                    metrics = get_metrics()
+                    metrics.consumer_batches_total.labels(outcome="commit_failed").inc()
+                    metrics.consumer_halted.labels(topic=self.topic).set(1)
+                    logger.error(
+                        "Halting consumer worker due to offset commit failure: %s",
+                        self._halt_reason,
+                        exc_info=True,
+                    )
+                    raise
+                t_commit_end = time.perf_counter()
+                commit_ms = max(0.0, (t_commit_end - t_commit_start) * 1000.0)
+
+                val_ms = getattr(self.processor, "last_validation_ms", 0.0)
+                db_ms = getattr(self.processor, "last_db_persist_ms", 0.0)
+                total_proc_ms = max(0.0, (time.perf_counter() - t_iter_start) * 1000.0)
+
+                self.last_stage_timing = StageTiming(
+                    poll_ms=round(poll_ms, 3),
+                    validation_ms=round(val_ms, 3),
+                    db_persist_ms=round(db_ms, 3),
+                    offset_commit_ms=round(commit_ms, 3),
+                    total_processing_ms=round(total_proc_ms, 3),
+                )
+                metrics = get_metrics()
+                metrics.record_stage_timing(self.last_stage_timing)
+                metrics.consumer_batches_total.labels(outcome="ok").inc()
+                metrics.consumer_halted.labels(topic=self.topic).set(0)
+
+                return batch_result
 
     def _commit_offset(self, msg: Any):
         """

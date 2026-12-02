@@ -82,6 +82,11 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in production}
+      LOG_JSON: "true"
+      METRICS_ENABLED: "true"
+      METRICS_REQUIRE_AUTH: ${METRICS_REQUIRE_AUTH:-false}
+      OTEL_ENABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318/v1/traces
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
@@ -129,6 +134,33 @@ services:
       - no-new-privileges:true
     mem_limit: 512m
     cpus: 1.0
+
+  tempo:
+    ports: !reset []
+    mem_limit: 512m
+    cpus: 0.5
+
+  otel-collector:
+    ports: !reset []
+    mem_limit: 256m
+    cpus: 0.5
+
+  prometheus:
+    ports: !override
+      - "127.0.0.1:9090:9090"
+    mem_limit: 512m
+    cpus: 0.5
+
+  grafana:
+    ports: !override
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set in production}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    mem_limit: 512m
+    cpus: 0.5
 
 networks:
   streamforge_internal:

@@ -14,6 +14,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, TypeVar
 
+from streamforge.telemetry.metrics import get_metrics
+
 try:
     import psycopg
     import psycopg.errors as err
@@ -196,8 +198,10 @@ class DatabaseRetryPolicy:
             try:
                 return operation(*args, **kwargs)
             except Exception as exc:
+                metrics = get_metrics()
                 is_transient = self.classifier(exc)
                 if not is_transient:
+                    metrics.postgres_retries_total.labels(outcome="fail_fast").inc()
                     logger.debug(
                         "Non-transient or ambiguous database error (%s: %s). Failing fast without retry.",
                         type(exc).__name__,
@@ -206,6 +210,7 @@ class DatabaseRetryPolicy:
                     raise
 
                 if attempts >= self.config.max_retries:
+                    metrics.postgres_retries_total.labels(outcome="exhausted").inc()
                     logger.error(
                         "Database transaction retries exhausted after %d attempts. Last error (%s): %s",
                         attempts + 1,
@@ -219,6 +224,7 @@ class DatabaseRetryPolicy:
                     random_uniform=self.random_uniform,
                 )
                 attempts += 1
+                metrics.postgres_retries_total.labels(outcome="retry").inc()
                 logger.warning(
                     "Transient database error on attempt %d/%d (%s: %s). Retrying in %.4fs...",
                     attempts,

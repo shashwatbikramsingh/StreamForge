@@ -8,18 +8,27 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import logging
+import time
 from typing import Any, Optional, Set
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
+from opentelemetry import propagate
+from opentelemetry.trace import SpanKind
+from prometheus_client import CONTENT_TYPE_LATEST
 import redis
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from streamforge.api.auth import AuthService, RevocationBackendUnavailableError, SESSION_COOKIE_NAME
+from streamforge.api.auth import (
+    AuthService,
+    RevocationBackendUnavailableError,
+    SESSION_COOKIE_NAME,
+    resolve_request_principal,
+)
 from streamforge.api.rate_limit import (
     RedisRateLimiter,
     build_rate_limit_exceeded_response,
@@ -30,6 +39,17 @@ from streamforge.api.schemas.health import ErrorResponse
 from streamforge.config.settings import Settings, get_settings
 from streamforge.storage.postgres_repository import PostgresRepository
 from streamforge.storage.repository import EventRepository
+from streamforge.telemetry import (
+    CORRELATION_HEADER,
+    bind_telemetry_context,
+    configure_structured_logging,
+    configure_tracing,
+    format_traceparent,
+    generate_correlation_id,
+    get_metrics,
+    sanitize_correlation_id,
+    trace_span,
+)
 
 logger = logging.getLogger("streamforge.api")
 
@@ -123,6 +143,19 @@ def create_app(
     Supports pre-injected test settings, repositories, and Redis clients.
     """
     app_settings = settings or get_settings()
+
+    if app_settings.environment != "test":
+        configure_structured_logging(
+            service_name=app_settings.otel_service_name or "streamforge-api",
+            level=app_settings.log_level,
+            json_format=app_settings.log_json,
+        )
+    if app_settings.otel_enabled:
+        configure_tracing(
+            service_name=app_settings.otel_service_name or "streamforge-api",
+            environment=app_settings.environment,
+            otlp_endpoint=app_settings.otel_exporter_otlp_endpoint,
+        )
 
     app = FastAPI(
         title="StreamForge Analytics API",
@@ -293,6 +326,87 @@ def create_app(
             )
         return response
 
+    @app.middleware("http")
+    async def observability_middleware(request: Request, call_next):
+        corr_id = (
+            sanitize_correlation_id(request.headers.get(CORRELATION_HEADER))
+            or generate_correlation_id()
+        )
+        request.state.correlation_id = corr_id
+
+        parent_ctx = propagate.extract(dict(request.headers))
+        t_start = time.perf_counter()
+        metrics = get_metrics()
+
+        with bind_telemetry_context(service="streamforge-api", correlation_id=corr_id):
+            with trace_span(
+                f"HTTP {request.method}",
+                parent_context=parent_ctx,
+                kind=SpanKind.SERVER,
+                attributes={
+                    "http.request.method": request.method,
+                    "url.path": request.url.path,
+                    "correlation_id": corr_id,
+                },
+            ) as span:
+                response = await call_next(request)
+                duration_sec = max(0.0, time.perf_counter() - t_start)
+                duration_ms = round(duration_sec * 1000.0, 3)
+
+                route_obj = request.scope.get("route")
+                raw_route_path = getattr(route_obj, "path", None)
+                if raw_route_path:
+                    if request.url.path.startswith("/api/v1/") and not raw_route_path.startswith("/api/v1"):
+                        route_path = f"/api/v1{raw_route_path}"
+                    else:
+                        route_path = raw_route_path
+                else:
+                    route_path = "unmatched"
+                status_code = int(response.status_code)
+                span.update_name(f"{request.method} {route_path}")
+                span.set_attribute("http.route", route_path)
+                span.set_attribute("http.response.status_code", status_code)
+
+                if app_settings.metrics_enabled and route_path != "/metrics":
+                    metrics.http_requests_total.labels(
+                        method=request.method,
+                        path=route_path,
+                        status_code=str(status_code),
+                    ).inc()
+                    metrics.http_request_duration_seconds.labels(
+                        method=request.method,
+                        path=route_path,
+                    ).observe(duration_sec)
+                    if status_code >= 400:
+                        status_class = "4xx" if status_code < 500 else "5xx"
+                        metrics.http_errors_total.labels(
+                            method=request.method,
+                            path=route_path,
+                            status_class=status_class,
+                        ).inc()
+
+                response.headers.setdefault("X-Correlation-ID", corr_id)
+                sc = span.get_span_context()
+                if sc is not None and sc.trace_id:
+                    response.headers.setdefault(
+                        "traceparent",
+                        format_traceparent(sc.trace_id, sc.span_id),
+                    )
+
+                logger.info(
+                    "HTTP %s %s -> %d",
+                    request.method,
+                    route_path,
+                    status_code,
+                    extra={
+                        "duration_ms": duration_ms,
+                        "http_method": request.method,
+                        "http_route": route_path,
+                        "status_code": status_code,
+                    },
+                )
+                return response
+
     # Strict CORS Configuration
     origins = app_settings.cors_origins_list
     has_wildcard = "*" in origins
@@ -309,10 +423,18 @@ def create_app(
             "Content-Type",
             "X-API-Key",
             "X-Correlation-ID",
+            "traceparent",
             "X-Requested-With",
             "X-CSRF-Token",
         ],
-        expose_headers=["X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After"],
+        expose_headers=[
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Reset",
+            "Retry-After",
+            "X-Correlation-ID",
+            "traceparent",
+        ],
     )
 
     # Host-header validation (outermost middleware)
@@ -388,8 +510,57 @@ def create_app(
         )
 
     # -------------------------------------------------------------------------
-    # Register Routers
+    # Register Routers & Prometheus Metrics Endpoint
     # -------------------------------------------------------------------------
+    @app.get("/metrics", include_in_schema=False)
+    def prometheus_metrics(request: Request) -> Response:
+        """Expose bounded-cardinality Prometheus metrics for scraping."""
+        if not app_settings.metrics_enabled:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"detail": "Metrics disabled"},
+            )
+
+        require_auth = (
+            app_settings.metrics_require_auth
+            if app_settings.metrics_require_auth is not None
+            else (app_settings.environment in ("staging", "production") and app_settings.is_auth_enabled)
+        )
+        if require_auth:
+            principal, supplied = resolve_request_principal(request)
+            if not supplied or principal is None:
+                return JSONResponse(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    content={"error": "Unauthorized", "detail": "Metrics scrape requires authentication"},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            if "health:read" not in principal.scopes:
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"error": "Forbidden", "detail": "Missing required scope 'health:read'"},
+                )
+
+        metrics = get_metrics()
+        repo = getattr(request.app.state, "repository", None)
+        if repo is not None:
+            try:
+                is_pg_up = bool(repo.ping(timeout_seconds=1.5))
+            except Exception:
+                is_pg_up = False
+            metrics.postgres_up.labels(service="api").set(1 if is_pg_up else 0)
+            if hasattr(repo, "get_pool_stats"):
+                metrics.update_pool_stats("api", repo.get_pool_stats())
+
+        rclient = getattr(request.app.state, "redis_client", None)
+        if rclient is not None:
+            try:
+                is_r_up = bool(rclient.ping())
+            except Exception:
+                is_r_up = False
+            metrics.redis_up.set(1 if is_r_up else 0)
+
+        return Response(content=metrics.render_latest(), media_type=CONTENT_TYPE_LATEST)
+
     app.include_router(root_router)
     app.include_router(api_v1_router)
 

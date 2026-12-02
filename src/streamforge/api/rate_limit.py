@@ -21,10 +21,11 @@ from fastapi.responses import JSONResponse
 from streamforge.api.auth import resolve_request_principal
 from streamforge.api.schemas.health import ErrorResponse
 from streamforge.config.settings import Settings
+from streamforge.telemetry.metrics import get_metrics
 
 logger = logging.getLogger("streamforge.api.rate_limit")
 
-_EXEMPT_PATHS = frozenset({"/health", "/health/live", "/health/ready"})
+_EXEMPT_PATHS = frozenset({"/health", "/health/live", "/health/ready", "/metrics"})
 
 # Atomic INCR + PEXPIRE + PTTL Lua script to avoid multi-command race conditions.
 _RATE_LIMIT_LUA = """
@@ -95,8 +96,21 @@ class RedisRateLimiter:
 
         identity = self._identity_for_request(request)
         redis_key = f"sf:rl:{bucket}:{identity}:{window_slot}"
+        metrics = get_metrics()
+        t0 = time.perf_counter()
 
-        result = self.redis_client.eval(_RATE_LIMIT_LUA, 1, redis_key, window_ms)
+        try:
+            result = self.redis_client.eval(_RATE_LIMIT_LUA, 1, redis_key, window_ms)
+            metrics.redis_operations_total.labels(operation="rate_limit", status="ok").inc()
+            metrics.redis_operation_duration_seconds.labels(operation="rate_limit").observe(
+                max(0.0, time.perf_counter() - t0)
+            )
+        except Exception:
+            metrics.redis_operations_total.labels(operation="rate_limit", status="error").inc()
+            metrics.redis_operation_duration_seconds.labels(operation="rate_limit").observe(
+                max(0.0, time.perf_counter() - t0)
+            )
+            raise
         current_count = int(result[0])
         pttl_ms = int(result[1]) if len(result) > 1 and result[1] is not None else window_ms
         retry_after = max(1, math.ceil(max(pttl_ms, 1000) / 1000.0))

@@ -180,6 +180,38 @@ class Settings(BaseModel):
         description="Target synthetic events per second",
     )
 
+    # Observability & Distributed Tracing (Day 13 M5)
+    log_json: bool = Field(
+        default=True,
+        description="Emit structured JSON logs (set LOG_JSON=false for plain console output)",
+    )
+    metrics_enabled: bool = Field(
+        default=True,
+        description="Enable Prometheus metrics collection and /metrics endpoints",
+    )
+    metrics_port: int = Field(
+        default=9101,
+        ge=1024,
+        le=65535,
+        description="Prometheus HTTP scrape port for non-API worker processes",
+    )
+    metrics_require_auth: Optional[bool] = Field(
+        default=None,
+        description="Require health:read scope on API /metrics (defaults True in staging/production)",
+    )
+    otel_enabled: bool = Field(
+        default=True,
+        description="Enable OpenTelemetry distributed tracing spans and W3C propagation",
+    )
+    otel_exporter_otlp_endpoint: str = Field(
+        default="",
+        description="OTLP/HTTP trace collector endpoint (e.g., http://otel-collector:4318/v1/traces)",
+    )
+    otel_service_name: str = Field(
+        default="",
+        description="Explicit OpenTelemetry service.name override",
+    )
+
     @field_validator("environment")
     @classmethod
     def validate_env_name(cls, v: str) -> str:
@@ -461,6 +493,21 @@ class Settings(BaseModel):
             redis_password=redis_password,
             redis_url_override=redis_url,
             producer_target_rate_eps=int(float(rate_raw)),
+            log_json=_parse_bool(os.getenv("LOG_JSON")) if os.getenv("LOG_JSON") else True,
+            metrics_enabled=(
+                _parse_bool(os.getenv("METRICS_ENABLED"))
+                if os.getenv("METRICS_ENABLED")
+                else True
+            ),
+            metrics_port=int(os.getenv("METRICS_PORT", "9101")),
+            metrics_require_auth=_parse_bool(os.getenv("METRICS_REQUIRE_AUTH")),
+            otel_enabled=(
+                _parse_bool(os.getenv("OTEL_ENABLED"))
+                if os.getenv("OTEL_ENABLED")
+                else True
+            ),
+            otel_exporter_otlp_endpoint=os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip(),
+            otel_service_name=os.getenv("OTEL_SERVICE_NAME", "").strip(),
         )
 
 

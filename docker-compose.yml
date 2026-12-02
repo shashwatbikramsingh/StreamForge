@@ -154,6 +154,12 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      LOG_JSON: ${LOG_JSON:-true}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      METRICS_REQUIRE_AUTH: ${METRICS_REQUIRE_AUTH:-false}
+      OTEL_ENABLED: ${OTEL_ENABLED:-true}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318/v1/traces}
+      OTEL_SERVICE_NAME: streamforge-api
     networks:
       - streamforge_internal
       - streamforge_edge
@@ -221,6 +227,14 @@ services:
       KAFKA_TOPIC_RIDES: ${KAFKA_TOPIC_RIDES:-streamforge.rides.v1}
       EVENTS_PER_SECOND: ${EVENTS_PER_SECOND:-5.0}
       ENABLE_ANOMALIES: ${ENABLE_ANOMALIES:-true}
+      LOG_JSON: ${LOG_JSON:-true}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      METRICS_PORT: "9102"
+      OTEL_ENABLED: ${OTEL_ENABLED:-true}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318/v1/traces}
+      OTEL_SERVICE_NAME: streamforge-producer
+    expose:
+      - "9102"
     networks:
       - streamforge_internal
     depends_on:
@@ -251,6 +265,16 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-streamforge}
       POSTGRES_USER: streamforge_writer
       POSTGRES_PASSWORD: ${POSTGRES_WRITER_PASSWORD:-sf_writer_dev_password}
+      LOG_JSON: ${LOG_JSON:-true}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      METRICS_PORT: "9101"
+      KAFKA_PARTITIONS: "3"
+      LAG_OBSERVER_INTERVAL_SECONDS: "5.0"
+      OTEL_ENABLED: ${OTEL_ENABLED:-true}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318/v1/traces}
+      OTEL_SERVICE_NAME: streamforge-consumer
+    expose:
+      - "9101"
     networks:
       - streamforge_internal
     depends_on:
@@ -266,9 +290,117 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # 7. Grafana Tempo (Distributed Trace Storage)
+  tempo:
+    image: grafana/tempo:2.6.1
+    container_name: streamforge-tempo
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - ./monitoring/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo_data:/var/tempo
+    networks:
+      - streamforge_internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # 8. OpenTelemetry Collector (OTLP Traces -> Tempo)
+  otel-collector:
+    image: otel/opentelemetry-collector:0.114.0
+    container_name: streamforge-otel-collector
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./monitoring/otel/otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
+    networks:
+      - streamforge_internal
+    depends_on:
+      tempo:
+        condition: service_started
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # 9. Prometheus (Metrics Scraping & Alert Evaluation)
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: streamforge-prometheus
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.enable-lifecycle"
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - streamforge_internal
+      - streamforge_edge
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # 10. Grafana (Provisioned Dashboards & Tempo Trace Exploration)
+  grafana:
+    image: grafana/grafana:11.3.1
+    container_name: streamforge-grafana
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-streamforge_grafana_dev}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    networks:
+      - streamforge_internal
+      - streamforge_edge
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      tempo:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   postgres_data:
   kafka_data:
+  prometheus_data:
+  grafana_data:
+  tempo_data:
 
 networks:
   streamforge_internal:

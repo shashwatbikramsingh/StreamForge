@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import logging
+import os
 import signal
 import sys
 import threading
@@ -16,6 +17,13 @@ from streamforge.consumer.worker import StreamConsumerWorker
 from streamforge.processor.engine import StreamProcessor
 from streamforge.storage.postgres_repository import PostgresRepository
 from streamforge.storage.repository import EventRepository
+from streamforge.telemetry import (
+    BackgroundLagObserver,
+    configure_structured_logging,
+    configure_tracing,
+    get_metrics,
+    start_worker_metrics_server,
+)
 
 logger = logging.getLogger("streamforge.consumer.runner")
 
@@ -139,16 +147,25 @@ def run_consumer_loop(
             )
             batches_executed += 1
 
+            metrics = get_metrics()
+            metrics.postgres_up.labels(service="consumer").set(1)
+            if hasattr(repo, "get_pool_stats"):
+                metrics.update_pool_stats("consumer", repo.get_pool_stats())
+
             if result is not None:
                 events_accepted += result.accepted_count
                 events_duplicate += result.duplicate_count
                 events_quarantined += result.quarantined_count
+                timing = getattr(active_worker, "last_stage_timing", None)
                 logger.info(
                     "Processed batch: accepted=%d duplicate=%d quarantined=%d total_committed=%d",
                     result.accepted_count,
                     result.duplicate_count,
                     result.quarantined_count,
                     active_worker.messages_committed,
+                    extra={
+                        "duration_ms": timing.total_processing_ms if timing else None,
+                    },
                 )
     except Exception as exc:
         halted_on_error = True
@@ -219,12 +236,38 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    logging.basicConfig(
-        level=getattr(logging, args.log_level.upper(), logging.INFO),
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    configure_structured_logging(
+        service_name=settings.otel_service_name or "streamforge-consumer",
+        level=args.log_level,
+        json_format=settings.log_json,
     )
+    if settings.otel_enabled:
+        configure_tracing(
+            service_name=settings.otel_service_name or "streamforge-consumer",
+            environment=settings.environment,
+            otlp_endpoint=settings.otel_exporter_otlp_endpoint,
+        )
 
     stop_event = threading.Event()
+    metrics_server = None
+    lag_observer = None
+    if settings.metrics_enabled:
+        metrics_port = int(os.getenv("METRICS_PORT", "9101"))
+        metrics_server = start_worker_metrics_server(port=metrics_port)
+
+    if not args.dry_run and settings.metrics_enabled:
+        try:
+            lag_observer = BackgroundLagObserver(
+                bootstrap_servers=settings.kafka_bootstrap_servers,
+                topic=settings.kafka_topic_rides,
+                group_id=settings.kafka_consumer_group,
+                partitions=int(os.getenv("KAFKA_PARTITIONS", "3")),
+                interval_seconds=float(os.getenv("LAG_OBSERVER_INTERVAL_SECONDS", "5.0")),
+            )
+            lag_observer.start()
+        except Exception as exc:
+            logger.warning("Failed to start BackgroundLagObserver: %s", exc)
+            lag_observer = None
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         logger.info("Received signal %s; initiating graceful consumer shutdown...", signum)
@@ -234,15 +277,24 @@ def main() -> None:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_signal)
 
-    summary = run_consumer_loop(
-        settings=settings,
-        batch_size=args.batch_size,
-        poll_timeout_seconds=args.poll_timeout,
-        dry_run=args.dry_run,
-        max_batches=args.max_batches,
-        wait_for_db_seconds=args.wait_for_db,
-        stop_event=stop_event,
-    )
+    try:
+        summary = run_consumer_loop(
+            settings=settings,
+            batch_size=args.batch_size,
+            poll_timeout_seconds=args.poll_timeout,
+            dry_run=args.dry_run,
+            max_batches=args.max_batches,
+            wait_for_db_seconds=args.wait_for_db,
+            stop_event=stop_event,
+        )
+    finally:
+        if lag_observer is not None:
+            try:
+                lag_observer.close()
+            except Exception as exc:
+                logger.warning("Error closing BackgroundLagObserver: %s", exc)
+        if metrics_server is not None:
+            metrics_server.stop()
 
     logger.info(
         "Consumer stopped (batches=%d, accepted=%d, duplicate=%d, quarantined=%d, halted=%s)",

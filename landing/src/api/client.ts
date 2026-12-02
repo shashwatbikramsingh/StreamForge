@@ -25,14 +25,29 @@ export class ApiClientError extends Error {
   public statusCode: number
   public errorDetail: unknown
   public isNetworkError: boolean
+  public correlationId?: string
 
-  constructor(message: string, statusCode = 500, errorDetail?: unknown, isNetworkError = false) {
+  constructor(
+    message: string,
+    statusCode = 500,
+    errorDetail?: unknown,
+    isNetworkError = false,
+    correlationId?: string,
+  ) {
     super(message)
     this.name = 'ApiClientError'
     this.statusCode = statusCode
     this.errorDetail = errorDetail
     this.isNetworkError = isNetworkError
+    this.correlationId = correlationId
   }
+}
+
+function generateCorrelationId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `sf-${crypto.randomUUID().replace(/-/g, '')}`
+  }
+  return `sf-${Date.now().toString(16)}${Math.random().toString(16).slice(2, 14)}`
 }
 
 export interface RequestOptions {
@@ -73,10 +88,12 @@ export class StreamForgeApiClient {
       options.signal.addEventListener('abort', () => controller.abort())
     }
 
+    const correlationId = generateCorrelationId()
     try {
       const method = options.method ?? 'GET'
       const headers: Record<string, string> = {
         Accept: 'application/json',
+        'X-Correlation-ID': correlationId,
         ...(method !== 'GET' ? { 'X-Requested-With': 'StreamForgeUI' } : {}),
         ...options.headers,
       }
@@ -93,6 +110,7 @@ export class StreamForgeApiClient {
       })
 
       clearTimeout(timer)
+      const responseCorrId = response.headers.get('x-correlation-id') || correlationId
 
       // Handle non-2xx HTTP responses
       if (!response.ok) {
@@ -108,7 +126,7 @@ export class StreamForgeApiClient {
             ? String((errorData as { detail: unknown }).detail)
             : `API request failed with status ${response.status} (${response.statusText})`
 
-        throw new ApiClientError(message, response.status, errorData, false)
+        throw new ApiClientError(message, response.status, errorData, false, responseCorrId)
       }
 
       // Parse JSON response
@@ -122,11 +140,17 @@ export class StreamForgeApiClient {
       }
 
       if (err instanceof DOMException && err.name === 'AbortError') {
-        throw new ApiClientError(`API request timed out after ${timeoutMs}ms`, 408, null, true)
+        throw new ApiClientError(
+          `API request timed out after ${timeoutMs}ms`,
+          408,
+          null,
+          true,
+          correlationId,
+        )
       }
 
       const errorMessage = err instanceof Error ? err.message : 'Unknown network failure'
-      throw new ApiClientError(`Network connection error: ${errorMessage}`, 0, err, true)
+      throw new ApiClientError(`Network connection error: ${errorMessage}`, 0, err, true, correlationId)
     }
   }
 

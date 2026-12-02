@@ -1,0 +1,91 @@
+# StreamForge Prometheus Alerting Rules (Day 13 M5.5)
+# Configurable thresholds are documented inline for each operational alert.
+
+groups:
+  - name: streamforge_availability_and_health
+    rules:
+      - alert: ApiUnavailable
+        expr: up{job="streamforge-api"} == 0
+        for: 10s
+        labels:
+          severity: critical
+          service: streamforge-api
+        annotations:
+          summary: "StreamForge FastAPI service is down"
+          description: "Prometheus failed to scrape streamforge-api for 10s."
+
+      - alert: PostgresDown
+        expr: min(streamforge_postgres_up) == 0
+        for: 10s
+        labels:
+          severity: critical
+          service: postgres
+        annotations:
+          summary: "PostgreSQL connectivity check failing"
+          description: "One or more StreamForge services report streamforge_postgres_up == 0."
+
+      - alert: RedisUnavailable
+        expr: streamforge_redis_up == 0
+        for: 10s
+        labels:
+          severity: critical
+          service: redis
+        annotations:
+          summary: "Redis backend is unreachable"
+          description: "streamforge-api reports streamforge_redis_up == 0; rate limiting and revocation checks will fail closed in production."
+
+      - alert: ConsumerHalted
+        expr: max(streamforge_consumer_halted) == 1
+        for: 0s
+        labels:
+          severity: critical
+          service: streamforge-consumer
+        annotations:
+          summary: "StreamForge Kafka consumer halted fail-stop"
+          description: "Consumer halted after an uncommitted processing or offset commit failure."
+
+  - name: streamforge_streaming_and_latency
+    rules:
+      # Default lag warning threshold: > 100 uncommitted messages across partitions
+      - alert: KafkaConsumerLagHigh
+        expr: sum by (topic, group) (streamforge_kafka_total_lag) > 100
+        for: 15s
+        labels:
+          severity: warning
+          service: kafka
+        annotations:
+          summary: "Kafka consumer group lag exceeded threshold (>100)"
+          description: "Total consumer lag for {{ $labels.topic }} ({{ $labels.group }}) is {{ $value }} messages."
+
+      # Default DLQ threshold: any new quarantine increase within 5m triggers warning
+      - alert: DlqGrowthDetected
+        expr: sum(increase(streamforge_consumer_dlq_events_total[5m])) > 0
+        for: 0s
+        labels:
+          severity: warning
+          service: streamforge-consumer
+        annotations:
+          summary: "Dead Letter Queue growth detected"
+          description: "{{ $value }} events routed to dead_letter_events in the last 5 minutes."
+
+      # Default 5xx error budget threshold: > 5% of HTTP requests over 2m window
+      - alert: ApiHighErrorRate
+        expr: (sum(rate(streamforge_http_errors_total{status_class="5xx"}[2m])) / clamp_min(sum(rate(streamforge_http_requests_total[2m])), 0.001)) > 0.05 and sum(rate(streamforge_http_requests_total[2m])) > 0.05
+        for: 30s
+        labels:
+          severity: critical
+          service: streamforge-api
+        annotations:
+          summary: "FastAPI 5xx error rate exceeds 5%"
+          description: "API 5xx error ratio over 2m is {{ printf \"%.2f\" $value }}."
+
+      # Default StageTiming p95 latency threshold: > 0.5s (500ms)
+      - alert: HighProcessingLatency
+        expr: histogram_quantile(0.95, sum by (le) (rate(streamforge_consumer_stage_duration_seconds_bucket{stage="total"}[5m]))) > 0.5
+        for: 30s
+        labels:
+          severity: warning
+          service: streamforge-consumer
+        annotations:
+          summary: "Consumer batch p95 processing latency exceeds 500ms"
+          description: "Total StageTiming p95 processing duration is {{ printf \"%.3f\" $value }}s."

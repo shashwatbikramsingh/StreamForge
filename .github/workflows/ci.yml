@@ -101,6 +101,7 @@ jobs:
           pytest \
             tests/unit/api/test_api_security_hardening.py::test_read_only_connection_blocks_database_mutation \
             tests/integration/security \
+            tests/integration/observability/test_pipeline_telemetry_live.py \
             tests/integration/storage \
             tests/integration/producer \
             tests/integration/pipeline \
@@ -190,6 +191,7 @@ jobs:
           API_AUTH_SECRET: streamforge_ci_auth_secret_at_least_32_characters
           API_ALLOWED_HOSTS: api.streamforge.example.com
           CORS_ORIGINS: https://streamforge.example.com
+          GRAFANA_ADMIN_PASSWORD: streamforge_ci_grafana_password
         run: |
           docker compose -f docker-compose.yml config --quiet
           docker compose -f docker-compose.yml -f docker-compose.prod.yml config --quiet
@@ -213,9 +215,12 @@ jobs:
           docker compose ps -a
           curl -fsS http://127.0.0.1:4173/healthz | grep -qx "ok"
 
-      - name: Run live canonical Docker API HTTP checks
+      - name: Run live canonical Docker API and observability stack checks
         run: |
-          pytest tests/integration/api/test_canonical_docker_api_live.py --junitxml=junit-docker-api.xml
+          pytest \
+            tests/integration/api/test_canonical_docker_api_live.py \
+            tests/integration/observability/test_observability_stack_live.py \
+            --junitxml=junit-docker-api.xml
           python -c "
           import xml.etree.ElementTree as ET
           root = ET.parse('junit-docker-api.xml').getroot()
@@ -224,8 +229,8 @@ jobs:
           skipped = int(suite.attrib.get('skipped', 0))
           failures = int(suite.attrib.get('failures', 0))
           errors = int(suite.attrib.get('errors', 0))
-          print(f'Docker API JUnit summary: tests={tests}, skipped={skipped}, failures={failures}, errors={errors}')
-          assert tests == 3 and skipped == 0 and failures == 0 and errors == 0
+          print(f'Docker API & Observability JUnit summary: tests={tests}, skipped={skipped}, failures={failures}, errors={errors}')
+          assert tests == 7 and skipped == 0 and failures == 0 and errors == 0
           "
 
       - name: Dump container logs on failure

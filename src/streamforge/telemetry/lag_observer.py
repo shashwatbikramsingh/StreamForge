@@ -21,6 +21,8 @@ from confluent_kafka import (
 )
 from confluent_kafka.admin import AdminClient, OffsetSpec
 
+from streamforge.telemetry.metrics import get_metrics
+
 logger = logging.getLogger("streamforge.telemetry.lag_observer")
 
 
@@ -165,6 +167,10 @@ class BackgroundLagObserver:
                     with self._lock:
                         self._failed_samples += 1
                         self._last_error = exc
+                    get_metrics().kafka_lag_observer_failures_total.labels(
+                        topic=self.topic,
+                        group=self.group_id,
+                    ).inc()
                     logger.warning("Background lag observation cycle failed: %s", exc)
                 finally:
                     with self._lock:
@@ -288,6 +294,11 @@ class BackgroundLagObserver:
             pkey = str(p)
             current_peak = self._peak_by_partition.get(pkey, 0)
             self._peak_by_partition[pkey] = max(current_peak, p_data["lag"])
+
+        try:
+            get_metrics().record_lag_snapshot(self.topic, self.group_id, snapshot)
+        except Exception:
+            pass
 
     def take_final_snapshot(self, timeout: Optional[float] = None) -> Dict[str, Any]:
         """
