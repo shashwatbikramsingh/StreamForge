@@ -95,13 +95,15 @@ def test_read_only_connection_blocks_database_mutation():
     2. The failed transaction is rolled back by the context manager.
     3. The pooled connection is returned in a clean state (read_only restored).
     4. A subsequent normal ingestion write and counter increment still succeed.
+    Runs strictly against an isolated disposable PostgreSQL database.
     """
     from datetime import datetime, timezone
     from decimal import Decimal
     from streamforge.events.schemas import RideEvent, RideEventType, RideRequestedPayload
+    from tests.disposable_postgres import create_disposable_database, drop_disposable_database
 
-    settings = Settings()
-    repo = PostgresRepository(dsn=settings.postgres_dsn)
+    disposable = create_disposable_database(prefix="streamforge_ro_test", initialize_schema=True)
+    repo = PostgresRepository(dsn=disposable.pg_dsn)
     try:
         # 1 & 2. Mutation attempt fails and is rolled back
         with repo.read_only_connection() as conn:
@@ -139,6 +141,7 @@ def test_read_only_connection_blocks_database_mutation():
         assert counter_val >= 1
     finally:
         repo.close()
+        drop_disposable_database(disposable)
 
 
 # -------------------------------------------------------------------------

@@ -18,8 +18,8 @@ from streamforge.storage.postgres_repository import PostgresRepository
 
 @pytest.fixture(scope="module")
 def real_postgres_repo():
-    """Module-scoped PostgreSQL repository backed by active container pool."""
-    settings = Settings()
+    """Module-scoped PostgreSQL repository backed by active isolated container pool."""
+    settings = Settings.from_env()
     repo = PostgresRepository(
         dsn=settings.postgres_dsn,
         min_size=2,

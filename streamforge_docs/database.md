@@ -1,172 +1,111 @@
-# StreamForge — Database Design Specification
+# Database Schema & Migration Management
 
-**Database:** PostgreSQL · **Schema changes:** Alembic migrations only · **Data:** synthetic ride events.  
-**Decision baseline:** `docs/adr/0001-mvp-baseline-decisions.md`.
+**Target Engine:** PostgreSQL 16 (`postgres:16-alpine`)  
+**Migration Tooling:** Alembic (`alembic/` + `python -m streamforge.storage.migrations`)  
+**Bootstrap Reference:** [docker/init-db.sql](../docker/init-db.sql) & [docker/provision-roles.sql](../docker/provision-roles.sql)
 
-## 1. Responsibilities
+---
 
-PostgreSQL stores accepted immutable event history, the derived ride projection, durable dead-letter records, and pipeline counters. Kafka is the transport and replay log, not the relational system of record. Database constraints and transactions provide the final integrity boundary.
+## 1. Canonical Schema Overview
 
-## 2. Modeling principles
+StreamForge persists streaming ride telemetry and durability metadata across four canonical tables in schema `public`:
 
-- Keep event identity (`event_id`) separate from business identity (`ride_id`).
-- Store accepted events as append-only records; do not mutate event history to reflect current ride state.
-- Update the `rides` projection in the same transaction as event insertion.
-- Use `TIMESTAMPTZ` for all timestamps and normalize input to UTC.
-- Store money as `NUMERIC(12,2)` in PostgreSQL and `Decimal` in Python; serialize JSON fare values as decimal strings.
-- Use JSONB for the validated versioned payload while retaining frequently queried fields as typed columns.
-- Use synthetic identifiers and coarse Bengaluru mobility-zone labels only.
+| Table | Purpose | Primary Key | Key Constraints & Guarantees |
+| --- | --- | --- | --- |
+| `processed_events` | Immutable, idempotency-checked event log | `id` (`BIGINT GENERATED ALWAYS AS IDENTITY`) | `event_id` unique (`VARCHAR(128)`, length 5–128); dot-notation `event_type`; `produced_at >= occurred_at`; atomic nullable-all/non-null-all Kafka coordinates (`source_topic`, `source_partition`, `source_offset`) |
+| `rides` | Current-state projection per ride lifecycle | `ride_id` (`VARCHAR(64)`, length 3–64) | Enforces monotonic `status_rank` (`1..4`) consistency against `status` (`ride.requested` .. `ride.cancelled`); positive fares (`NUMERIC(12,2)`); `currency = 'INR'`; `pickup_city <> dropoff_city` |
+| `dead_letter_events` | Poison-pill / invalid / exhausted-retry quarantine | `id` (`BIGINT GENERATED ALWAYS AS IDENTITY`) | Validated `failure_category`; `failure_reason` length 1–2000; `payload` bounded to `524288` bytes (512 KiB); `attempt_count >= 1` |
+| `pipeline_counters` | Durable operational metrics (`duplicates_ignored`, `transient_retries`) | `metric_key` (`TEXT`) | Non-negative `metric_value >= 0`; baseline seed via `ON CONFLICT DO NOTHING` |
 
-## 3. Logical tables
+### Canonical Indexes
 
-### `processed_events`
+- **`processed_events` (baseline + M6.2 forward index):**
+  - `processed_events_pkey` (`id`)
+  - `processed_events_event_id_key` (`event_id`, unique)
+  - `idx_processed_events_ride_id` (`ride_id`)
+  - `idx_processed_events_occurred_at` (`occurred_at`)
+  - `idx_processed_events_type_time` (`event_type, occurred_at`)
+  - `idx_processed_events_ingested_at` (`ingested_at`) — added in Alembic revision `0002_ingested_at_idx` to eliminate sequential scans on `AnalyticsService.get_metrics_overview(time_basis='ingested_at')`.
+- **`rides`:** `rides_pkey` (`ride_id`), `idx_rides_status` (`status`), `idx_rides_requested_at` (`requested_at`), `idx_rides_pickup_dropoff` (`pickup_city, dropoff_city`).
+- **`dead_letter_events`:** `dead_letter_events_pkey` (`id`), `idx_dlq_failed_at` (`failed_at`), `idx_dlq_failure_category` (`failure_category`), `idx_dlq_event_id` (`event_id`), `idx_dlq_ride_id` (`ride_id`), `idx_dlq_source_coordinates` (`source_topic, source_partition, source_offset`).
+- **`pipeline_counters`:** `pipeline_counters_pkey` (`metric_key`).
 
-| Column | Type | Notes |
-|---|---|---|
-| `id` | BIGINT GENERATED ALWAYS AS IDENTITY | Internal primary key |
-| `event_id` | UUID | NOT NULL, UNIQUE; idempotency key |
-| `ride_id` | UUID | NOT NULL; business entity key |
-| `event_type` | TEXT | NOT NULL; constrained to the five supported ride event types |
-| `schema_version` | INTEGER | NOT NULL, CHECK > 0 |
-| `occurred_at` | TIMESTAMPTZ | NOT NULL; domain event time |
-| `produced_at` | TIMESTAMPTZ | NOT NULL; producer emission time |
-| `ingested_at` | TIMESTAMPTZ | NOT NULL; database ingestion timestamp, default `now()` |
-| `producer` | TEXT | NOT NULL; source component |
-| `payload` | JSONB | NOT NULL; validated payload |
-| `topic` | TEXT | NOT NULL; Kafka source topic |
-| `partition_id` | INTEGER | NOT NULL, CHECK >= 0 |
-| `offset_value` | BIGINT | NOT NULL, CHECK >= 0 |
+---
 
-`ingested_at` records the database-side ingestion timestamp; it is not a guaranteed physical transaction-commit timestamp. `event_id` is the canonical deduplication key. Do not assume Kafka coordinates are globally unique across topics or clusters.
+## 2. Role Separation & Least Privilege
 
-### `rides` (derived projection)
+Runtime services never connect as PostgreSQL superuser `postgres`:
 
-| Column | Type | Notes |
-|---|---|---|
-| `ride_id` | UUID | Primary key |
-| `rider_id` | TEXT | NOT NULL; synthetic identifier |
-| `driver_id` | TEXT | Nullable synthetic identifier; populated on acceptance and later events |
-| `pickup_city` | TEXT | NOT NULL; one of the approved Bengaluru zones |
-| `dropoff_city` | TEXT | NOT NULL; one of the approved Bengaluru zones; differs from pickup |
-| `status` | TEXT | NOT NULL; `REQUESTED`, `ACCEPTED`, `STARTED`, `COMPLETED`, `CANCELLED` |
-| `status_rank` | SMALLINT | NOT NULL; monotonic rank 1–4 |
-| `fare_amount` | NUMERIC(12,2) | NOT NULL, CHECK > 0 |
-| `currency` | CHAR(3) | NOT NULL; MVP constraint `INR` |
-| `requested_at` | TIMESTAMPTZ | Nullable lifecycle timestamp |
-| `accepted_at` | TIMESTAMPTZ | Nullable lifecycle timestamp |
-| `started_at` | TIMESTAMPTZ | Nullable lifecycle timestamp |
-| `completed_at` | TIMESTAMPTZ | Nullable lifecycle timestamp |
-| `cancelled_at` | TIMESTAMPTZ | Nullable lifecycle timestamp |
-| `updated_at` | TIMESTAMPTZ | NOT NULL; projection update timestamp |
+- **`streamforge_writer`** (used by Kafka consumer `PostgresRepository`): `SELECT, INSERT, UPDATE` on canonical tables and `USAGE, SELECT` on identity sequences (`NOSUPERUSER NOCREATEROLE NOCREATEDB`).
+- **`streamforge_reader`** (used by FastAPI `AnalyticsService`): `SELECT`-only access (`NOSUPERUSER NOCREATEROLE NOCREATEDB`).
+- **`postgres`** (superuser / schema owner): reserved strictly for initial bootstrap (`docker/init-db.sql`, `docker/provision-roles.sql`), Alembic schema migrations, and database administration.
 
-#### State transition and out-of-order policy
+---
 
-Ranks are `REQUESTED` (1), `ACCEPTED` (2), `STARTED` (3), and terminal `COMPLETED` (4) / `CANCELLED` (4). The processor must enforce legal transitions; rank alone is not sufficient to distinguish the two terminal states.
+## 3. Alembic Schema Versioning & Operational Policy
 
-- A valid event is inserted into `processed_events` and its projection changes are applied in one transaction.
-- When a lower-ranked event arrives after a higher-ranked event, preserve the current `status` and `status_rank`. The event remains in accepted event history, and missing lifecycle timestamps / driver metadata may be backfilled with `COALESCE` where the event is otherwise consistent.
-- Once a ride is terminal, a conflicting terminal event (`COMPLETED` versus `CANCELLED`) is an invalid transition. Roll back the attempted `processed_events` insertion and persist the source message in `dead_letter_events` with `failure_category = 'invalid_state_transition'`.
-- Repeated same-state events with different `event_id` values require explicit processor policy and tests; database event uniqueness only deduplicates identical event IDs.
+Schema evolution is governed by **Alembic** (`alembic.ini`, `alembic/env.py`, `alembic/versions/`) and exposed via the explicit management CLI [`src/streamforge/storage/migrations.py`](../src/streamforge/storage/migrations.py).
 
-### `dead_letter_events`
+### Core Safety Rules
 
-PostgreSQL is the primary durable DLQ for the MVP.
+1. **No implicit startup migrations:** Neither FastAPI (`streamforge.api`) nor the Kafka consumer (`streamforge.consumer`) applies DDL migrations on process startup. Schema changes are explicit operator/deployment steps.
+2. **Programmatic DSN loading & explicit `public` schema:** `alembic/env.py` never stores credentials in `alembic.ini` (`get_settings().sqlalchemy_postgres_dsn`), pins `version_table_schema="public"`, and all DDL/DML migrations qualify objects explicitly with `public.` without `IF NOT EXISTS` on `0001_baseline` tables/indexes or `0002` `CREATE INDEX CONCURRENTLY`, so behavior is invariant to PostgreSQL `search_path` and name collisions (such as a materialized view index) fail visibly and roll back cleanly.
+3. **Guarded baseline adoption (`0001_baseline`):**
+   - For **fresh empty databases**, run `python -m streamforge.storage.migrations upgrade --target head` directly to create the canonical baseline (`0001_baseline`) and forward migrations (`0002_ingested_at_idx`).
+   - For **pre-existing databases initialized by `docker/init-db.sql`** without `alembic_version`, `upgrade` refuses to execute `0001_baseline` DDL until the operator verifies full schema equivalence and adopts the baseline:
+     1. `python -m streamforge.storage.migrations verify-baseline` — confirms all 4 tables, column types/lengths/precision/nullability/defaults/identity, PK/UNIQUE/CHECK/FK constraints, full canonical index definitions (and zero extra unexpected indexes), identity sequences, `streamforge_reader`/`streamforge_writer` non-superuser attributes, empty `pg_auth_members` role memberships, all 7 PostgreSQL table privileges (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`), individual `USAGE`/`SELECT`/`UPDATE` sequence privileges, absence of unauthorized `WITH GRANT OPTION` across schemas/tables/sequences, and absence of unauthorized column-level ACLs (`pg_attribute.attacl` and `has_column_privilege`) match `docker/init-db.sql`.
+     2. `python -m streamforge.storage.migrations adopt-baseline` — stamps `0001_baseline` (refuses to run on empty, drifted, extra-indexed, or already-versioned databases).
+     3. `python -m streamforge.storage.migrations upgrade --target head` — applies forward migrations (`0002_ingested_at_idx`).
+4. **Irreversible baseline:** `0001_baseline` is permanently irreversible across both `python -m streamforge.storage.migrations downgrade` and direct `alembic downgrade` execution (`alembic/env.py` aborts before step 1, and `0001_baseline.downgrade()` raises unconditionally).
 
-| Column | Type | Notes |
-|---|---|---|
-| `id` | BIGINT GENERATED ALWAYS AS IDENTITY | Primary key |
-| `event_id` | UUID | Nullable; set only when safely parseable |
-| `source_topic` | TEXT | NOT NULL |
-| `source_partition` | INTEGER | NOT NULL, CHECK >= 0 |
-| `source_offset` | BIGINT | NOT NULL, CHECK >= 0 |
-| `failure_category` | TEXT | NOT NULL; `validation_error`, `invalid_state_transition`, `transient_exhausted`, `processing_error` |
-| `failure_reason` | TEXT | NOT NULL; sanitized and bounded |
-| `payload` | TEXT | NOT NULL; original raw message, bounded to 64 KiB |
-| `failed_at` | TIMESTAMPTZ | NOT NULL, default `now()` |
-| `attempt_count` | INTEGER | NOT NULL, CHECK >= 1 |
+### CLI Reference
 
-The source Kafka offset is committed only after the DLQ row is durably committed. A DLQ write failure leaves the source offset uncommitted and must surface an operational error. Do not also publish to a Kafka DLQ topic in the MVP unless a later ADR changes ownership.
+```bash
+# Inspect migration revision history defined in alembic/versions/
+python -m streamforge.storage.migrations history
 
-### `pipeline_counters`
+# Inspect active revision(s) in the target database
+python -m streamforge.storage.migrations current
 
-A small PostgreSQL-backed counter table provides durable MVP counters used by the API. Suggested columns:
+# Verify complete canonical baseline equivalence before stamping an init-db.sql database
+python -m streamforge.storage.migrations verify-baseline
 
-| Column | Type | Notes |
-|---|---|---|
-| `metric_key` | TEXT | Primary key; allowlisted keys such as `duplicates_ignored`, `transient_retries` |
-| `metric_value` | BIGINT | NOT NULL, default 0, CHECK >= 0 |
-| `updated_at` | TIMESTAMPTZ | NOT NULL, default `now()` |
+# Stamp an unstamped canonical database at 0001_baseline
+python -m streamforge.storage.migrations adopt-baseline
 
-Counters must be incremented transactionally with the outcome they represent. In the MVP, only `duplicates_ignored` and `transient_retries` are durable counters in this table. Accepted-event counts are derived from `processed_events`; rejected/DLQ counts are derived from `dead_letter_events` (and may be grouped by `failure_category`). Published-event counts, processing rate, and consumer lag are unavailable unless separately instrumented. These derived counts are not rows in `pipeline_counters`. This table is not a substitute for time-series telemetry.
+# Apply pending migrations up to head
+python -m streamforge.storage.migrations upgrade --target head
 
-## 4. Index strategy
+# Revert only forward non-baseline revisions cleanly (0001_baseline cannot be reverted)
+python -m streamforge.storage.migrations downgrade --target 0001_baseline
+```
 
-Create only indexes tied to documented query patterns:
+### Zero-Downtime Index Note (`0002_ingested_at_idx`)
 
-- UNIQUE constraint/index on `processed_events(event_id)`.
-- `idx_processed_events_occurred_at` on `processed_events(occurred_at DESC)`.
-- `idx_processed_events_ingested_at` on `processed_events(ingested_at DESC)`.
-- `idx_processed_events_type_occurred` on `processed_events(event_type, occurred_at DESC)`.
-- `idx_rides_status_updated` on `rides(status, updated_at DESC)`.
-- `idx_rides_routes` on `rides(pickup_city, dropoff_city)`.
-- `idx_dlq_failed_at` on `dead_letter_events(failed_at DESC)`.
+`0002_ingested_at_idx` executes inside Alembic's `op.get_context().autocommit_block()` so PostgreSQL runs:
 
-Validate query plans with representative data and `EXPLAIN (ANALYZE, BUFFERS)` before adding further indexes. Indexes add write and storage costs.
+```sql
+CREATE INDEX CONCURRENTLY idx_processed_events_ingested_at
+ON public.processed_events (ingested_at);
+```
 
-## 5. Transaction and idempotency pattern
+without acquiring write-blocking `SHARE` locks on live `public.processed_events` traffic, and without `IF NOT EXISTS` so any name collision after pre-flight validation fails loudly. Likewise, `downgrade()` executes `DROP INDEX CONCURRENTLY IF EXISTS public.idx_processed_events_ingested_at;` inside `autocommit_block()`.
 
-### 5.1 Single-Event Processing
-1. Begin a database transaction.
-2. Insert into `processed_events` using `ON CONFLICT (event_id) DO NOTHING`.
-3. If no row was inserted, increment `pipeline_counters('duplicates_ignored')`, commit, and do not reapply the projection.
-4. If inserted, lock the existing ride projection row with `SELECT ... FOR UPDATE` when present, validate the state transition, and apply the projection update in the same transaction.
-5. Commit the database transaction.
-6. Commit the Kafka offset only after the durable database outcome is known.
+> During both `upgrade()` and `downgrade()` in online mode **and** in emitted offline `--sql` scripts (via a standalone PostgreSQL `DO $sf_guard$` validation block executed before entering `autocommit_block()`), `0002_ingested_at_idx` verifies the complete definition of any existing `public.idx_processed_events_ingested_at` (`relkind='i'`, `processed_events`, `btree`, non-unique, non-primary, non-partial, non-expression, `indoptions=[0]`, `columns=['ingested_at']`, `opclasses=['timestamptz_ops']`, empty collations, canonical `pg_get_indexdef()`). Unrelated, partial, or altered objects abort immediately rather than being dropped. Online upgrades automatically drop and rebuild an invalid index matching that exact definition, while offline upgrade scripts fail safely with an explicit `DROP INDEX CONCURRENTLY` instruction.
 
-### 5.2 Micro-Batch Processing (Day 6 Hybrid Architecture)
-Implemented in `persist_events_batch()`:
-1. **Outer Transaction**: Single transaction per micro-batch (e.g. 50 events) using a pooled connection.
-2. **Bulk Multi-Row Insert**: Single parameterized `INSERT INTO processed_events ... VALUES (...), (...) ON CONFLICT (event_id) DO NOTHING RETURNING event_id` for all distinct event IDs in the batch.
-3. **In-Memory Four-State Tracking**: Partitions batch records into `pending`, `accepted`, `duplicate`, and `quarantined`.
-4. **Sequential Projection Updates**: Updates `rides` projections sequentially in arrival order, preserving monotonic lifecycle ordering without triggering PostgreSQL's duplicate intra-batch update restriction.
-5. **Verified Compensating Delete**: On terminal projection conflict, purges tentative `processed_events` row via `DELETE ... RETURNING event_id` and verifies row deletion before durably writing to `dead_letter_events`. Deletion failure triggers outer transaction rollback.
-6. **Aggregated Counter Increment**: Updates `duplicates_ignored` once per batch with `delta = duplicate_count`.
-7. **Synchronous Multi-Partition Commit**: Advances highest contiguous Kafka offset per partition only after outer transaction commits.
+---
 
-If a transition is invalid, roll back the valid-event transaction, then write the DLQ record in a separate transaction. Commit the source offset only after that DLQ transaction succeeds. A crash after database commit but before offset commit causes redelivery; the unique `event_id` makes that replay idempotent.
+## 4. Revision Log
 
-The consumer must not commit a later offset in a partition while an earlier message's outcome remains unresolved. Prefer serial processing per partition for the MVP; if processing concurrently, implement contiguous completed-offset tracking and test it.
+| Revision | Down Revision | Summary |
+| --- | --- | --- |
+| `0001_baseline` | `None` | Exact canonical schema baseline (`processed_events`, `rides`, `dead_letter_events`, `pipeline_counters`, 16 baseline indexes, initial counters seed) matching `docker/init-db.sql` |
+| `0002_ingested_at_idx` | `0001_baseline` | Adds `idx_processed_events_ingested_at` on `processed_events(ingested_at)` for `AnalyticsService` ingestion-time window queries |
 
-## 6. Analytics definitions
+---
 
-- **Terminal cancellation rate:** cohort rides are selected by `rides.requested_at` in the half-open interval `[from, to)`. Numerator = distinct cohort rides whose current terminal status is `CANCELLED`. Denominator = distinct cohort rides whose current terminal status is `COMPLETED` or `CANCELLED`. Pending and in-progress rides are excluded; return NULL when the denominator is zero. This is a request-time cohort, not a cancellation-event-time window.
-- **Pipeline ingestion latency:** `EXTRACT(EPOCH FROM (ingested_at - produced_at)) * 1000.0` milliseconds. This measures producer-emission-to-database-ingestion delay. `ingested_at` is assigned during the transaction and is not physical commit time; do not describe this as producer-to-commit latency.
-- **Event time:** use `occurred_at` for business-event windows when explicitly requested.
-- **Ingestion time:** use `ingested_at` for arrival/ingestion windows when explicitly requested.
-- Count distinct `ride_id` for ride metrics and event rows for event metrics.
+## 5. External References
 
-## 7. Migrations and operations
-
-- Use Alembic; all schema changes are reviewed migrations.
-- Never edit an already-applied migration; create a new migration.
-- Use a least-privilege application role where practical.
-- Persist local database state with a named Docker volume. Destructive resets require explicit user approval.
-- Use parameterized SQL / ORM expressions, bounded queries, UTC-aware filters, and deliberate connection/transaction boundaries.
-
-## 8. Required tests
-
-- Duplicate `event_id` does not create another event or double-apply the projection.
-- Valid lifecycle transitions update status and lifecycle timestamps correctly.
-- Late lower-ranked events do not downgrade status and can backfill missing metadata.
-- Conflicting terminal transitions roll back the event insert and are durably dead-lettered.
-- DLQ persistence failure prevents source offset commit.
-- Transaction rollback leaves no partial event/projection update.
-- Migration upgrade works from an empty database; downgrade is tested only where safe.
-- Concurrent processing cannot commit past an unresolved earlier offset in the same partition.
-
-## 9. References
-
-- PostgreSQL documentation: https://www.postgresql.org/docs/
-- Constraints: https://www.postgresql.org/docs/current/ddl-constraints.html
-- Indexes: https://www.postgresql.org/docs/current/indexes.html
-- Transactions: https://www.postgresql.org/docs/current/tutorial-transactions.html
+- PostgreSQL 16 Documentation: https://www.postgresql.org/docs/16/
+- Alembic Documentation: https://alembic.sqlalchemy.org/en/latest/
+- Day 14 PostgreSQL Lifecycle Audit: [DAY_14_AUDIT.md](../DAY_14_AUDIT.md)

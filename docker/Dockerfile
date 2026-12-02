@@ -34,6 +34,8 @@ RUN groupadd --gid 10001 appgroup \
 WORKDIR /app
 
 COPY --from=builder --chown=appuser:appgroup /opt/venv /opt/venv
+COPY --chown=appuser:appgroup alembic.ini ./
+COPY --chown=appuser:appgroup alembic ./alembic
 
 USER appuser
 

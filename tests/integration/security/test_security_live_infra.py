@@ -62,7 +62,7 @@ def test_postgres_least_privilege_roles_enforced():
     Verify idempotent provisioning and strict SQL privilege boundaries for
     streamforge_reader (SELECT-only) and streamforge_writer (DML-only, no DDL).
     """
-    admin_settings = Settings()
+    admin_settings = Settings.from_env()
     provision_least_privilege_roles(
         admin_dsn=admin_settings.postgres_dsn,
         writer_password=_WRITER_PW,

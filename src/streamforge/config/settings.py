@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import secrets
 from typing import Any, Dict, List, Literal, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote_plus, urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -343,6 +343,18 @@ class Settings(BaseModel):
         return (
             f"postgresql://{self.postgres_user}:{self.postgres_password}"
             f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
+        )
+
+    @property
+    def sqlalchemy_postgres_dsn(self) -> str:
+        """Construct SQLAlchemy psycopg3 PostgreSQL connection URI without leaking secrets in logs."""
+        user = quote_plus(self.postgres_user)
+        password = quote_plus(self.postgres_password)
+        db_name = quote_plus(self.postgres_db)
+        return (
+            f"postgresql+psycopg://{user}:{password}"
+            f"@{self.postgres_host}:{self.postgres_port}/{db_name}"
+            f"?sslmode={quote_plus(self.postgres_sslmode)}"
         )
 
     @property

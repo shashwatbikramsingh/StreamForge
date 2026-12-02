@@ -36,7 +36,7 @@ def _cleanup_test_rows(dsn: str, event_ids: list[str], ride_id: str) -> None:
 
 
 def test_live_kafka_postgres_correlation_dlq_and_lag_metrics():
-    settings = Settings()
+    settings = Settings.from_env()
     assert settings.environment in ("development", "test")
     configure_tracing("streamforge-m5-live-test", environment=settings.environment)
 
