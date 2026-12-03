@@ -1,0 +1,28 @@
+[Unit]
+Description=StreamForge One-Shot Encrypted PostgreSQL Backup (streamforge-backup-daily)
+Documentation=https://github.com/streamforge/streamforge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Non-secret env vars only in /etc/streamforge/backup.env (never STREAMFORGE_BACKUP_DB_PASSWORD
+# or STREAMFORGE_BACKUP_KEYS, because Docker --env-file exposes values in docker inspect Config.Env).
+# Database password and keyring are mounted as separate read-only secret files (0400/0440).
+# Host privilege note: invoking /usr/bin/docker requires host Docker daemon access (/var/run/docker.sock),
+# which is host root-equivalent even though the backup container itself runs non-root UID 10001.
+EnvironmentFile=/etc/streamforge/backup.env
+TimeoutStartSec=1830
+KillMode=mixed
+KillSignal=SIGTERM
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/backups /var/lib/streamforge/backup-status
+ExecStart=/usr/bin/docker run --rm --user 10001:10001 --cap-drop=ALL --security-opt=no-new-privileges:true --network streamforge_default --env-file /etc/streamforge/backup.env -e STREAMFORGE_BACKUP_DB_PASSWORD_FILE=/run/secrets/backup_db_password -v /etc/streamforge/backup_db_password:/run/secrets/backup_db_password:ro -v /backups:/backups:rw -v /var/lib/streamforge/backup-status:/status:rw -v /etc/streamforge/backup-keyring.json:/secrets/backup_keyring.json:ro streamforge-backup:latest python -m streamforge.storage.backups --backup-dir /backups --keyring-file /secrets/backup_keyring.json scheduled-run --job-id streamforge-backup-daily --trigger-source systemd_timer --status-file /status/backup_status.json --compression 6 --timeout-seconds 1800
+
+[Install]
+# Intentionally activated via streamforge-backup.timer; operator must enable manually:
+#   systemctl enable --now streamforge-backup.timer
+WantedBy=multi-user.target

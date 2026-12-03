@@ -1,0 +1,12 @@
+[Unit]
+Description=StreamForge Scheduled Encrypted PostgreSQL Backup Timer (streamforge-backup-daily)
+Requires=streamforge-backup.service
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 UTC
+AccuracySec=1s
+Persistent=true
+Unit=streamforge-backup.service
+
+[Install]
+WantedBy=timers.target

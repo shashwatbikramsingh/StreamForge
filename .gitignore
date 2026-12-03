@@ -47,6 +47,12 @@ ENV/
 
 # Local Scratch & Backups
 scratch/
+/backups/
 *.backup
+*.dump
+*.globals.sql
+*.sha256
+*.enc
+*.lock
 *.zip
 

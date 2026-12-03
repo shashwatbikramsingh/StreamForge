@@ -38,7 +38,10 @@ Runtime services never connect as PostgreSQL superuser `postgres`:
 
 - **`streamforge_writer`** (used by Kafka consumer `PostgresRepository`): `SELECT, INSERT, UPDATE` on canonical tables and `USAGE, SELECT` on identity sequences (`NOSUPERUSER NOCREATEROLE NOCREATEDB`).
 - **`streamforge_reader`** (used by FastAPI `AnalyticsService`): `SELECT`-only access (`NOSUPERUSER NOCREATEROLE NOCREATEDB`).
-- **`postgres`** (superuser / schema owner): reserved strictly for initial bootstrap (`docker/init-db.sql`, `docker/provision-roles.sql`), Alembic schema migrations, and database administration.
+- **`streamforge_backup_reader`** & **`streamforge_backup`** (manual opt-in backup roles provisioned via [`docker/provision-backup-role.sql`](../docker/provision-backup-role.sql), never auto-provisioned by startup or CI):
+  - `streamforge_backup_reader` (`NOLOGIN`): `USAGE` on schema `public`, `SELECT` on all tables and sequences in `public`, and `ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT SELECT`.
+  - `streamforge_backup` (`LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`): `CONNECT` scoped to the target `streamforge` database only, granted `streamforge_backup_reader` with PostgreSQL 16 explicit membership options `WITH INHERIT TRUE, SET FALSE` (providing database-scoped read coverage without cluster-wide `pg_read_all_data` or `SET ROLE` escalation).
+- **`postgres`** (superuser / schema owner): reserved strictly for initial bootstrap (`docker/init-db.sql`, `docker/provision-roles.sql`), opt-in backup role provisioning, Alembic schema migrations, and database administration. Routine automated backups (`scheduled-run`) strictly forbid `--allow-superuser`.
 
 ---
 
@@ -104,8 +107,66 @@ without acquiring write-blocking `SHARE` locks on live `public.processed_events`
 
 ---
 
-## 5. External References
+## 5. Encrypted Logical Backups & Scheduling (`M6.3`)
+
+StreamForge provides encrypted, authenticated PostgreSQL 16 logical backups via [`src/streamforge/storage/backups.py`](../src/streamforge/storage/backups.py) (wrapped by [`scripts/db_backup.py`](../scripts/db_backup.py)) and packaged in the hardened non-root `backup` Docker image stage (`UID 10001`, `postgresql-client-16` `16.16`, `cryptography`).
+
+### 5.1 Logical Capture & Scope Boundaries
+
+Each backup generation creates two artifacts streamed directly from subprocess `stdout` without ever writing unencrypted dump files to disk:
+
+1. **Database Logical Archive (`<backup_id>.dump.enc`):** `pg_dump --format=custom --compress=<0..9> --no-password --verbose` against the target `streamforge` database, preserving schema DDL, data, ownership, and ACL metadata.
+2. **Cluster Global Metadata (`<backup_id>.globals.sql.enc`):** `pg_dumpall --globals-only --no-role-passwords --no-password` capturing roles, memberships, and tablespaces without password hashes (`STREAMFORGE_BACKUP_MAINTENANCE_DB` defaults to `postgres` or the target database). Decrypted/streamed globals are verified structurally to confirm absence of `PASSWORD`, `SCRAM-SHA-256$`, `md5...`, and unauthorized psql meta-commands (while accepting PostgreSQL 16.10+ `\restrict`/`\unrestrict` tokens).
+3. **Fail-Closed Privilege & Safety Pre-Flight:** Refuses execution if the backup role is a superuser (`require_non_superuser=True`), lacks database-scoped `SELECT`, if Row-Level Security (`relrowsecurity`) is enabled on `public` tables without bypass capability, or if ungranted PostgreSQL large objects exist. Credentials are delivered to `pg_dump`/`pg_dumpall` strictly via an ephemeral `0600` `PGPASSFILE` that is deleted immediately after streaming.
+
+### 5.2 Encryption, Checksums & Authenticated Manifests (`backup_crypto.py`)
+
+- **Container Format (`SFBKPENC` v1):** Bounded-memory streaming `AES-256-GCM` encryption (default chunk size `4 MiB`, configurable `1 KiB`–`64 MiB`). Every artifact uses a fresh 256-bit `file_salt` and per-artifact subkey derived via `HKDF-SHA256`, combined with a fresh 64-bit random `nonce_prefix` and monotonic 32-bit `chunk_index` bound into per-chunk `AAD` (`chunk_count <= 0xFFFFFFFF`).
+- **Ciphertext & Plaintext Integrity:** Each encrypted artifact produces a `.sha256` sidecar checked against `manifest.json`, and `manifest.json` records `plaintext_size_bytes`, `plaintext_sha256`, `ciphertext_size_bytes`, `ciphertext_sha256`, `chunk_count`, and `encryption.key_id`, authenticated via an `HKDF-SHA256`-derived `HMAC-SHA256` signature (`schema_version = 1`).
+- **Keyring Isolation & Rotation:** Keyrings are stored strictly outside the Git repository, `PGDATA`, and backup destination root (enforcing `0600`/`0400` on POSIX and rejecting symlinks pointing inside forbidden paths). Rotating keys adds a new key ID as `current_key_id` while retaining previous key IDs so historical generations remain verifiable and decryptable.
+
+### 5.3 Storage Isolation, Advisory Locking, Retention & Verification
+
+- **Filesystem Isolation:** `validate_backup_destination()` and `validate_status_file_path()` reject symlinks, Git repository paths, `streamforge_postgres_data`, and `PGDATA`. `backup_status.json` and operational logs must live outside the backup artifact directory so retention and verification treat backup directories strictly.
+- **Cross-Platform Locking (`backup_retention.py`):** Non-blocking advisory locks on `<backup_dir>/.lock` (`fcntl.flock` on POSIX; `kernel32.LockFileEx` on Windows) serialize exclusive `backup` / `prune` / `scheduled-run` runs while allowing concurrent read-only `verify` (`LOCK_SH`) operations and failing closed if `.lock` is absent alongside existing generations or `.deleting/`/`.staging/` directories.
+- **Retention & Safe Quarantine (`prune`):** Counts only generations that pass full `verify_generation_crypto()` authentication, unconditionally protects the newest valid generation (`retain_count >= 1`), preserves tampered/missing-key/incomplete directories for investigation, and moves expired verified generations to `.deleting/` for bottom-up removal with idempotent crash recovery. `--dry-run` performs zero filesystem mutations.
+- **Independent Verification (`verify`):** Streaming-decrypts each target generation without writing plaintext to disk, verifies HMAC manifest, `.sha256` sidecars, AEAD chunk integrity, streams `database.dump.enc` directly into `pg_restore --list` checking canonical StreamForge tables (`processed_events`, `rides`, `dead_letter_events`, `pipeline_counters`) and identity sequences (`processed_events_id_seq`, `dead_letter_events_id_seq`), and structurally validates `globals.sql.enc`. Reports `cryptographically_verified`, `archive_readable`, `globals_structurally_valid`, and `restore_status: "restore_not_tested"` (`restore_tested: false`).
+
+### 5.4 One-Shot Scheduling & Secret Isolation (`backup_scheduler.py`)
+
+- **Windows Task Scheduler & Linux systemd:** Uses strictly one-shot scheduled runs (`scheduled_backup.ps1` via Task Scheduler XML with explicit `<UserId>`, `InteractiveToken`/`Password`/`S4U` logon modes, dynamic future UTC `<StartBoundary>`, `StartWhenAvailable=true`, `IgnoreNew`, explicit `<WorkingDirectory>` + absolute `-File`, `Enabled=false` by default; and Linux `deploy/systemd/streamforge-backup.service` (`Type=oneshot`) + `deploy/systemd/streamforge-backup.timer` (`UTC` `OnCalendar`, `Persistent=true`)).
+- **Container Secret Isolation:** Non-secret host/DB settings reside in `backup.env`; the database password is passed solely via a separate read-only file mount (`-e STREAMFORGE_BACKUP_DB_PASSWORD_FILE=/run/secrets/backup_db_password`, `-v ...:/run/secrets/backup_db_password:ro`) so container inspection (`docker inspect Config.Env`) exposes no credentials; keyring material is mounted `0400`/`0600` `:ro` on Linux systemd and streamed over `stdin` into ephemeral `0600` `/tmp/sf_keyring.json` on Windows Docker Desktop; containers execute with `--user 10001:10001 --cap-drop=ALL --security-opt=no-new-privileges:true`.
+
+### 5.5 Operational CLI Reference (`python -m streamforge.storage.backups`)
+
+| Subcommand | Purpose & Key Flags |
+| --- | --- |
+| `preflight` | Inspect PG 16 client versions, least-privilege role attributes, RLS, and large objects. |
+| `backup` | Run staged encrypted `pg_dump` + `pg_dumpall` backup (`--compression`, `--retain-count`, `--prune-dry-run`). |
+| `verify` | Read-only independent verification (`--backup-id <id>` or `--all`, `--output {json,text}`). |
+| `prune` | Retention pruning (`--retain-count N`, optional `--dry-run`, `--output {json,text}`). |
+| `scheduled-run` | 10-step one-shot backup -> independent verify -> conditional prune -> isolated `backup_status.json` (`--job-id`, `--trigger-source`, `--status-file`, `--log-file`, `--retain-count`, `--timeout-seconds`, `--min-free-bytes`, `--output {json,text}`; forbids `--allow-superuser`). |
+| `render-schedule` | Render & validate Task Scheduler XML / systemd units without enabling (`--target {windows,systemd,all}`, `--out-dir`, `--cadence`, `--utc-hour`, `--utc-minute`, `--windows-user-id`, `--windows-logon-type`, `--start-boundary-utc`, `--working-dir`, `--env-file`, `--db-password-file`, `--enabled`). |
+
+### 5.6 Proposed RPO/RTO Targets vs Verified Capabilities & Limitations
+
+- **Proposed Targets (Pending M6.4 Measurement):** Daily scheduled backup cadence (`02:00:00 UTC`) corresponds to a **proposed RPO <= 24 hours** for full logical snapshots; restoration RTO is **unmeasured** until **M6.4** and depends on dataset size plus manual rebuild/role restoration time.
+- **Explicit M6.3 Boundaries:**
+  - M6.3 creates and cryptographically/structurally verifies backups; **`pg_restore --list` confirms archive readability and TOC presence only, NOT database restoreability** (`restore_tested` is always `false`).
+  - Full database restore workflows and measured RTO belong to **M6.4**; WAL archiving and Point-in-Time Recovery (PITR) belong to **M6.5**.
+  - Historical key IDs must be retained in the keyring to verify or restore historical backups; losing all copies of a key makes backups encrypted under that key permanently inaccessible.
+  - Global object dumps intentionally omit role passwords (`--no-role-passwords`); operators must re-provision or restore role credentials out-of-band during cluster recovery.
+  - On Linux hosts running container-based scheduled backups, invoking `/usr/bin/docker` requires access to `/var/run/docker.sock` (which is host root-equivalent even though the backup container itself runs as UID `10001`).
+  - Scheduler templates are validated structurally (including `systemd-analyze verify` and PowerShell `Container`-mode execution), but host Task Scheduler and `systemd` timers remain **disabled/unregistered** until explicitly enabled by an operator.
+
+Full operational guides live in [`docs/operations/backups/`](../docs/operations/backups/README.md) and the complete Day 15 record lives in [`DAY_15_M6_3.md`](../DAY_15_M6_3.md).
+
+---
+
+## 6. External References
 
 - PostgreSQL 16 Documentation: https://www.postgresql.org/docs/16/
 - Alembic Documentation: https://alembic.sqlalchemy.org/en/latest/
 - Day 14 PostgreSQL Lifecycle Audit: [DAY_14_AUDIT.md](../DAY_14_AUDIT.md)
+- Day 15 Backup Implementation Record: [DAY_15_M6_3.md](../DAY_15_M6_3.md)
+- Backup Operator Runbooks: [docs/operations/backups/README.md](../docs/operations/backups/README.md)
