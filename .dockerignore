@@ -21,11 +21,16 @@ streamforge_docs
 tests
 scripts
 scratch
+backups
 *.md
 *.png
 *.jpg
 *.zip
 *.log
+*.dump
+*.sha256
+*.enc
+*.lock
 .env
 .env.*
 !.env.example

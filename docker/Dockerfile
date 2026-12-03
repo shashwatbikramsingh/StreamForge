@@ -69,3 +69,33 @@ HEALTHCHECK --interval=20s --timeout=3s --start-period=10s --retries=3 \
     CMD ["python", "-c", "import pathlib; assert 'streamforge.producer' in pathlib.Path('/proc/1/cmdline').read_text()"]
 
 CMD ["python", "-m", "streamforge.producer", "--continuous"]
+
+
+FROM python:3.13-slim AS backup
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    STREAMFORGE_SERVICE_ROLE=backup \
+    STREAMFORGE_BACKUP_DIR=/backups
+
+RUN groupadd --gid 10001 appgroup \
+    && useradd --uid 10001 --gid appgroup --shell /usr/sbin/nologin --create-home appuser \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && install -d -m 0755 /usr/share/postgresql-common/pgdg \
+    && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt trixie-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client-16 \
+    && apt-get purge -y --auto-remove curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0700 -o appuser -g appgroup /backups
+
+WORKDIR /app
+
+COPY --from=builder --chown=appuser:appgroup /opt/venv /opt/venv
+
+USER appuser
+
+CMD ["python", "-m", "streamforge.storage.backups", "--help"]
