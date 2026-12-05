@@ -890,14 +890,24 @@ def test_timeout_interruption_lock_contention_and_powershell_wrapper(monkeypatch
 
     def _hold_in_hook(_staging: Path) -> None:
         entered_evt.set()
-        release_evt.wait(timeout=10)
+        # Deterministic synchronization: keep the holder lock active until the test's
+        # `finally:` calls `release_evt.set()` after all competing checks finish.
+        release_evt.wait()
 
+    cfg_hold = bs.BackupScheduleConfig(
+        job_id="sf-timeout",
+        backup_dir=bkp_root,
+        status_file=status_file,
+        keyring_file=kr_path,
+        log_file=log_file,
+        timeout_seconds=180,
+    )
     monkeypatch.setattr(bkp, "generate_backup_id", lambda _d=None: "20261203T181500Z_hold0004")
     worker_exc: list[BaseException] = []
 
     def _run_holder_sched():
         try:
-            bs.run_scheduled_backup(src, cfg_fast, _pre_promote_hook=_hold_in_hook)
+            bs.run_scheduled_backup(src, cfg_hold, _pre_promote_hook=_hold_in_hook)
         except BaseException as exc:
             worker_exc.append(exc)
 
@@ -921,10 +931,13 @@ def test_timeout_interruption_lock_contention_and_powershell_wrapper(monkeypatch
 
     t_hold = threading.Thread(target=_run_holder_sched, daemon=True)
     t_hold.start()
+    c1_proc = None
+    c2_proc = None
+    c3_proc = None
     try:
-        assert entered_evt.wait(timeout=5)
-        # Concurrent scheduled CLI -> rejected exit 2
-        c1 = subprocess.run(
+        assert entered_evt.wait(timeout=10)
+        # Launch competing subprocesses concurrently so all collide with active holder synchronously
+        c1_proc = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -937,14 +950,12 @@ def test_timeout_interruption_lock_contention_and_powershell_wrapper(monkeypatch
                 "--status-file",
                 str(status_file),
             ],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             env=env,
-            check=False,
         )
-        assert c1.returncode == 2
-        # Concurrent manual backup -> rejected cleanly (lock_contention or PG connection unavailable, zero mutation)
-        c2 = subprocess.run(
+        c2_proc = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -955,14 +966,12 @@ def test_timeout_interruption_lock_contention_and_powershell_wrapper(monkeypatch
                 str(kr_path),
                 "backup",
             ],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             env=env,
-            check=False,
         )
-        assert c2.returncode != 0
-        # Concurrent prune -> rejected exit 2
-        c3 = subprocess.run(
+        c3_proc = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -975,12 +984,17 @@ def test_timeout_interruption_lock_contention_and_powershell_wrapper(monkeypatch
                 "--retain-count",
                 "1",
             ],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             env=env,
-            check=False,
         )
-        assert c3.returncode == 2
+        _c1_out, _c1_err = c1_proc.communicate(timeout=30)
+        _c2_out, _c2_err = c2_proc.communicate(timeout=30)
+        _c3_out, _c3_err = c3_proc.communicate(timeout=30)
+        assert c1_proc.returncode == 2
+        assert c2_proc.returncode != 0
+        assert c3_proc.returncode == 2
         # In-process concurrent manual backup, prune, and read-only verify all hit BackupLockError
         with pytest.raises(bkp.BackupLockError):
             bkp.run_logical_backup(src, bkp_root, keyring=kr)
@@ -989,6 +1003,10 @@ def test_timeout_interruption_lock_contention_and_powershell_wrapper(monkeypatch
         with pytest.raises(bkp.BackupLockError):
             bkp.verify_backup_generations(bkp_root, keyring=kr, verify_all=True)
     finally:
+        for proc in (c1_proc, c2_proc, c3_proc):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
         release_evt.set()
         t_hold.join(timeout=10)
     assert worker_exc == []
