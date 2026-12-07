@@ -47,6 +47,7 @@ else:
     msvcrt = None  # type: ignore[assignment]
 
 import psycopg
+from psycopg import sql as pg_sql
 
 from streamforge.config.settings import _read_env_or_file
 from streamforge.storage.backup_crypto import (
@@ -86,6 +87,7 @@ from streamforge.storage.backups import (
     DEFAULT_PG_MAJOR,
     BackupToolError,
     _resolve_executable,
+    format_pgpass_field,
     parse_pg_tool_version,
     redact_secrets,
     validate_backup_destination,
@@ -4044,3 +4046,622 @@ def isolated_restore_decryption_workspace(
                     )
                 if bundle is None:
                     raise
+
+
+# ---------------------------------------------------------------------------
+# M6.4.3 & M6.4.4 — Selective Globals Replay & Database Archive Restoration
+# ---------------------------------------------------------------------------
+
+BOOTSTRAP_CLUSTER_ROLES = frozenset({"postgres"})
+BOOTSTRAP_TABLESPACES = frozenset({"pg_default", "pg_global"})
+
+_GLOBALS_CREATE_ROLE_RE = re.compile(r"^\s*CREATE\s+ROLE\s+(\S+)\s*", re.IGNORECASE)
+_GLOBALS_ALTER_ROLE_RE = re.compile(r"^\s*ALTER\s+ROLE\s+(\S+)\s*", re.IGNORECASE)
+_GLOBALS_GRANT_ROLE_RE = re.compile(r"^\s*GRANT\s+(\S+)\s+TO\s+(\S+)", re.IGNORECASE)
+_GLOBALS_TABLESPACE_RE = re.compile(r"^\s*(CREATE|ALTER)\s+TABLESPACE\s+(\S+)", re.IGNORECASE)
+_GLOBALS_SESSION_RE = re.compile(
+    r"^\s*(SET\s+\S+\s*=|SELECT\s+pg_catalog\.set_config\s*\()",
+    re.IGNORECASE,
+)
+_PG_ERRORS_IGNORED_RE = re.compile(r"errors\s+ignored\s+on\s+restore:\s*([1-9]\d*)", re.IGNORECASE)
+
+
+def _unquote_sql_ident(token: str) -> str:
+    clean = token.strip().rstrip(";").strip()
+    if clean.startswith('"') and clean.endswith('"') and len(clean) >= 2:
+        return clean[1:-1].replace('""', '"')
+    return clean
+
+
+@contextmanager
+def _temporary_restore_pgpass_file(
+    target: RestoreTargetConfig,
+    *,
+    temp_root: Path,
+) -> Iterator[Optional[Path]]:
+    """Create ephemeral 0600 / Protected-DACL PGPASSFILE outside backup/repo/PGDATA and scrub on exit."""
+    if not target.password:
+        yield None
+        return
+
+    host_f = format_pgpass_field(target.host, field_name="host")
+    port_f = format_pgpass_field(str(target.port), field_name="port")
+    user_f = format_pgpass_field(target.admin_user, field_name="user")
+    pw_f = format_pgpass_field(target.password, field_name="password")
+
+    dbs: list[str] = []
+    for db_name in (target.target_database, target.maintenance_db):
+        if db_name not in dbs:
+            dbs.append(db_name)
+
+    content = "\n".join(
+        f"{host_f}:{port_f}:{format_pgpass_field(db_name, field_name='database')}:{user_f}:{pw_f}"
+        for db_name in dbs
+    ) + "\n"
+
+    temp_root_resolved, _ = validate_restore_temp_root(temp_root, min_free_bytes=0)
+    temp_root_resolved.mkdir(parents=True, exist_ok=True)
+    priv_dir, _ = _create_secured_workspace_dir(temp_root_resolved, f"pgpass_{secrets.token_hex(4)}")
+    pgpass_path = priv_dir / "pgpass"
+    try:
+        fh = _open_new_nofollow_secure_file(pgpass_path)
+        try:
+            fh.write(content.encode("utf-8"))
+            fh.flush()
+            _fsync_file_fd(fh.fileno())
+        finally:
+            fh.close()
+        verify_workspace_acl_strict(pgpass_path, is_dir=False)
+        yield pgpass_path
+    finally:
+        secure_cleanup_decryption_workspace(priv_dir, allowed_parent=temp_root_resolved)
+
+
+@dataclass(frozen=True)
+class FilteredGlobalsPlan:
+    """Selective global-object replay plan excluding bootstrap roles and tablespaces by policy."""
+
+    roles_to_restore: list[str]
+    memberships_to_restore: list[str]
+    skipped_bootstrap_roles: list[str]
+    skipped_bootstrap_statements: list[str]
+    skipped_tablespaces: list[str]
+    applied_statement_count: int
+    rendered_sql: str
+    password_recovery_policy: str = "role_password_hashes_omitted_manual_reprovision_required"
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "roles_to_restore": list(self.roles_to_restore),
+            "memberships_to_restore": list(self.memberships_to_restore),
+            "skipped_bootstrap_roles": list(self.skipped_bootstrap_roles),
+            "skipped_bootstrap_statements": list(self.skipped_bootstrap_statements),
+            "skipped_tablespaces": list(self.skipped_tablespaces),
+            "applied_statement_count": self.applied_statement_count,
+            "password_recovery_policy": self.password_recovery_policy,
+            "warnings": list(self.warnings),
+        }
+
+
+@dataclass(frozen=True)
+class GlobalsRestoreResult:
+    """Structured result of selective cluster-global role & membership replay (M6.4.4)."""
+
+    roles_restored: list[str]
+    verified_roles_present: list[str]
+    memberships_replayed: list[str]
+    skipped_bootstrap_roles: list[str]
+    skipped_tablespaces: list[str]
+    applied_statement_count: int
+    exit_code: int
+    duration_seconds: float
+    password_recovery_policy: str
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class DatabaseRestoreResult:
+    """Structured outcome of isolated PostgreSQL custom-dump restoration (M6.4.3)."""
+
+    target_database: str
+    database_created: bool
+    dump_path: str
+    pg_restore_exit_code: int
+    jobs: int
+    no_owner: bool
+    restored_relation_count: int
+    duration_seconds: float
+    stderr_summary: str
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def parse_and_filter_globals_sql(
+    globals_path: Path,
+    *,
+    allow_tablespaces: bool = False,
+) -> FilteredGlobalsPlan:
+    """Read verified globals.sql without symlinks, exclude bootstrap roles/tablespaces, and validate safety."""
+    if _is_symlink_or_reparse(globals_path):
+        raise RestoreSafetyError(
+            f"Refusing symlink/reparse globals SQL file '{globals_path}'.",
+            category="protected_target_violation",
+        )
+
+    validator = StreamingGlobalsStructuralValidator()
+    chunks: list[bytes] = []
+    fd = _open_existing_nofollow_fd(globals_path, write=False)
+    with os.fdopen(fd, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            validator.feed(chunk)
+            chunks.append(chunk)
+    validator.finalize()
+
+    raw_text = b"".join(chunks).decode("utf-8", errors="strict")
+    lines_clean: list[str] = []
+    for raw_line in raw_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("--"):
+            continue
+        if stripped.startswith("\\"):
+            cmd_token = stripped.split(None, 1)[0].lower()
+            if cmd_token in ("\\restrict", "\\unrestrict", "\\connect", "\\encoding"):
+                continue
+            raise RestoreSafetyError(
+                f"Globals SQL contains disallowed psql meta-command '{cmd_token}'.",
+                category="protected_target_violation",
+            )
+        lines_clean.append(stripped)
+
+    statements: list[str] = []
+    buf = ""
+    for line in lines_clean:
+        buf = f"{buf} {line}".strip() if buf else line
+        while ";" in buf:
+            head, buf = buf.split(";", 1)
+            stmt_clean = head.strip()
+            if stmt_clean:
+                statements.append(stmt_clean)
+    if buf.strip():
+        statements.append(buf.strip())
+
+    session_stmts: list[str] = []
+    role_stmts: list[str] = []
+    grant_stmts: list[str] = []
+    ts_stmts: list[str] = []
+    roles_to_restore: list[str] = []
+    memberships_to_restore: list[str] = []
+    skipped_bootstrap_roles: list[str] = []
+    skipped_bootstrap_statements: list[str] = []
+    skipped_tablespaces: list[str] = []
+    warnings: list[str] = [
+        "Day 15 globals backups intentionally omit role passwords (--no-role-passwords); "
+        "provision credentials separately after restore."
+    ]
+
+    for stmt in statements:
+        m_cr = _GLOBALS_CREATE_ROLE_RE.match(stmt)
+        if m_cr:
+            rname = _unquote_sql_ident(m_cr.group(1))
+            if rname.lower() in BOOTSTRAP_CLUSTER_ROLES or rname.lower().startswith("pg_"):
+                if rname not in skipped_bootstrap_roles:
+                    skipped_bootstrap_roles.append(rname)
+                skipped_bootstrap_statements.append(f"CREATE ROLE {rname}")
+                continue
+            if "$sf_role$" in stmt:
+                raise RestoreSafetyError(
+                    "Globals CREATE ROLE statement contains reserved dollar-quote delimiter.",
+                    category="protected_target_violation",
+                )
+            if rname not in roles_to_restore:
+                roles_to_restore.append(rname)
+            role_stmts.append(
+                f"DO $sf_role$ BEGIN {stmt}; EXCEPTION WHEN duplicate_object THEN NULL; END $sf_role$;"
+            )
+            continue
+
+        m_ar = _GLOBALS_ALTER_ROLE_RE.match(stmt)
+        if m_ar:
+            rname = _unquote_sql_ident(m_ar.group(1))
+            if rname.lower() in BOOTSTRAP_CLUSTER_ROLES or rname.lower().startswith("pg_"):
+                if rname not in skipped_bootstrap_roles:
+                    skipped_bootstrap_roles.append(rname)
+                skipped_bootstrap_statements.append(f"ALTER ROLE {rname}")
+                continue
+            if rname not in roles_to_restore:
+                roles_to_restore.append(rname)
+            role_stmts.append(f"{stmt};")
+            continue
+
+        m_gr = _GLOBALS_GRANT_ROLE_RE.match(stmt)
+        if m_gr:
+            role_a = _unquote_sql_ident(m_gr.group(1))
+            role_b = _unquote_sql_ident(m_gr.group(2))
+            membership = f"{role_a}->{role_b}"
+            if membership not in memberships_to_restore:
+                memberships_to_restore.append(membership)
+            grant_stmts.append(f"{stmt};")
+            continue
+
+        m_ts = _GLOBALS_TABLESPACE_RE.match(stmt)
+        if m_ts:
+            ts_name = _unquote_sql_ident(m_ts.group(2))
+            if ts_name.lower() in BOOTSTRAP_TABLESPACES or not allow_tablespaces:
+                if ts_name not in skipped_tablespaces:
+                    skipped_tablespaces.append(ts_name)
+                warnings.append(
+                    f"Skipped TABLESPACE statement for '{ts_name}' (allow_tablespaces={allow_tablespaces})."
+                )
+                continue
+            ts_stmts.append(f"{stmt};")
+            continue
+
+        if _GLOBALS_SESSION_RE.match(stmt):
+            session_stmts.append(f"{stmt};")
+            continue
+
+        raise RestoreSafetyError(
+            f"Globals SQL contains unsupported or unsafe cluster statement: {stmt[:120]!r}",
+            category="protected_target_violation",
+        )
+
+    applied = [*session_stmts, *role_stmts, *ts_stmts, *grant_stmts]
+    rendered = "\n".join(applied) + ("\n" if applied else "")
+    return FilteredGlobalsPlan(
+        roles_to_restore=roles_to_restore,
+        memberships_to_restore=memberships_to_restore,
+        skipped_bootstrap_roles=skipped_bootstrap_roles,
+        skipped_bootstrap_statements=skipped_bootstrap_statements,
+        skipped_tablespaces=skipped_tablespaces,
+        applied_statement_count=len(applied),
+        rendered_sql=rendered,
+        warnings=warnings,
+    )
+
+
+def restore_globals_to_cluster(
+    target: RestoreTargetConfig,
+    *,
+    preflight: RestorePreflightReport,
+    globals_path: Path,
+    psql_bin: Optional[str] = None,
+    timeout_seconds: int = 300,
+    allow_tablespaces: bool = False,
+) -> GlobalsRestoreResult:
+    """Safely replay filtered non-bootstrap roles/memberships into an isolated disposable PG16 cluster."""
+    target.validate()
+    if not preflight.disposable_isolation_verified:
+        raise RestoreSafetyError(
+            "Refusing cluster-global role replay without verified disposable cluster isolation.",
+            category="protected_target_violation",
+        )
+    if not target.apply_globals:
+        raise RestoreConfigError("restore_globals_to_cluster called while target.apply_globals=False.")
+    if isinstance(timeout_seconds, bool) or int(timeout_seconds) < 1:
+        raise RestoreConfigError(f"timeout_seconds must be >= 1, got {timeout_seconds!r}.")
+
+    started = time.monotonic()
+    plan = parse_and_filter_globals_sql(globals_path, allow_tablespaces=allow_tablespaces)
+    psql_exe = _resolve_executable(psql_bin or target.psql_bin)
+    secrets_list = target.secrets_for_redaction()
+    ws_root = Path(preflight.temp_workspace_root)
+    script_dir, _ = _create_secured_workspace_dir(ws_root, f"globals_{secrets.token_hex(4)}")
+    filtered_script = script_dir / "filtered_globals.sql"
+    try:
+        fh = _open_new_nofollow_secure_file(filtered_script)
+        try:
+            fh.write(plan.rendered_sql.encode("utf-8"))
+            fh.flush()
+            _fsync_file_fd(fh.fileno())
+        finally:
+            fh.close()
+        verify_workspace_acl_strict(filtered_script, is_dir=False)
+
+        with _temporary_restore_pgpass_file(target, temp_root=ws_root) as pgpass_path:
+            child_env = os.environ.copy()
+            child_env.pop("PGPASSWORD", None)
+            if pgpass_path is not None:
+                child_env["PGPASSFILE"] = str(pgpass_path)
+            else:
+                child_env.pop("PGPASSFILE", None)
+
+            cmd = [
+                psql_exe,
+                "-X",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "--no-password",
+                "-h",
+                target.host,
+                "-p",
+                str(target.port),
+                "-U",
+                target.admin_user,
+                "-d",
+                target.maintenance_db,
+                "-f",
+                str(filtered_script),
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    env=child_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=int(timeout_seconds),
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RestoreTimeoutError(
+                    f"psql globals replay exceeded {timeout_seconds}s timeout."
+                ) from exc
+    finally:
+        secure_cleanup_decryption_workspace(script_dir, allowed_parent=ws_root)
+
+    redacted_stderr = redact_restore_secrets(proc.stderr or "", extra_secrets=secrets_list)
+    if proc.returncode != 0 or "FATAL:" in redacted_stderr or "ERROR:" in redacted_stderr:
+        raise RestoreExecutionError(
+            f"Global objects replay failed (exit={proc.returncode}): {redacted_stderr.strip()}",
+            category="globals_restore_failed",
+        )
+
+    verified_roles: list[str] = []
+    if plan.roles_to_restore:
+        try:
+            with psycopg.connect(
+                **target.connect_kwargs(dbname=target.maintenance_db),
+                autocommit=True,
+            ) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s) ORDER BY rolname;",
+                        (plan.roles_to_restore,),
+                    )
+                    verified_roles = [str(r[0]) for r in cur.fetchall()]
+        except psycopg.Error as exc:
+            raise _classify_psycopg_error(exc, target=target, stage="globals role verification") from exc
+
+        missing_roles = sorted(set(plan.roles_to_restore) - set(verified_roles))
+        if missing_roles:
+            raise RestoreExecutionError(
+                f"Global objects replay exited 0 but expected role(s) {missing_roles} are absent from pg_roles.",
+                category="globals_restore_failed",
+            )
+
+    return GlobalsRestoreResult(
+        roles_restored=plan.roles_to_restore,
+        verified_roles_present=verified_roles,
+        memberships_replayed=plan.memberships_to_restore,
+        skipped_bootstrap_roles=plan.skipped_bootstrap_roles,
+        skipped_tablespaces=plan.skipped_tablespaces,
+        applied_statement_count=plan.applied_statement_count,
+        exit_code=int(proc.returncode),
+        duration_seconds=round(time.monotonic() - started, 4),
+        password_recovery_policy=plan.password_recovery_policy,
+        warnings=list(plan.warnings),
+    )
+
+
+def create_target_database_if_needed(
+    target: RestoreTargetConfig,
+    *,
+    preflight: RestorePreflightReport,
+) -> bool:
+    """Create destination database using template0/UTF8 when absent; never overwrites non-empty DB."""
+    if target.target_database.lower() in RESERVED_SYSTEM_DATABASES:
+        raise RestoreSafetyError(
+            f"Refusing reserved system database '{target.target_database}'.",
+            category="protected_target_violation",
+        )
+    if preflight.target_database_exists:
+        if not preflight.target_database_empty:
+            raise RestoreSafetyError(
+                f"Refusing restore into existing non-empty database '{target.target_database}'.",
+                category="destination_not_empty",
+            )
+        return False
+
+    if not target.create_target_db:
+        raise RestoreConfigError(
+            f"Target database '{target.target_database}' does not exist and create_target_db=False."
+        )
+
+    try:
+        with psycopg.connect(
+            **target.connect_kwargs(dbname=target.maintenance_db),
+            autocommit=True,
+        ) as conn:
+            with conn.cursor() as cur:
+                stmt = pg_sql.SQL(
+                    "CREATE DATABASE {} WITH TEMPLATE = template0 ENCODING = 'UTF8';"
+                ).format(pg_sql.Identifier(target.target_database))
+                cur.execute(stmt)
+        return True
+    except psycopg.Error as exc:
+        raise _classify_psycopg_error(exc, target=target, stage="create target database") from exc
+
+
+def _drop_disposable_target_database_on_abort(
+    target: RestoreTargetConfig,
+    *,
+    preflight: RestorePreflightReport,
+) -> None:
+    """Cleanly remove a newly created failed disposable DB so partial corrupt data is not left behind."""
+    if not preflight.disposable_isolation_verified:
+        return
+    if target.target_database.lower() in RESERVED_SYSTEM_DATABASES:
+        return
+    try:
+        with psycopg.connect(
+            **target.connect_kwargs(dbname=target.maintenance_db),
+            autocommit=True,
+        ) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    pg_sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE);").format(
+                        pg_sql.Identifier(target.target_database)
+                    )
+                )
+    except psycopg.Error:
+        pass
+
+
+def restore_database_archive(
+    target: RestoreTargetConfig,
+    *,
+    preflight: RestorePreflightReport,
+    dump_path: Path,
+    pg_restore_bin: Optional[str] = None,
+    jobs: int = 1,
+    no_owner: bool = False,
+    timeout_seconds: int = 1800,
+    cleanup_failed_target_db: bool = True,
+) -> DatabaseRestoreResult:
+    """Restore a verified custom-format dump into target_database via pg_restore with fail-closed checks."""
+    target.validate()
+    if not preflight.version_compatible:
+        raise RestoreCompatibilityError(
+            "Cannot execute restore: preflight version compatibility failed.",
+            category="version_incompatible",
+        )
+    if target.target_database.lower() in RESERVED_SYSTEM_DATABASES:
+        raise RestoreSafetyError(
+            f"Refusing restore into reserved PostgreSQL system database '{target.target_database}'.",
+            category="protected_target_violation",
+        )
+    if isinstance(jobs, bool) or int(jobs) < 1 or int(jobs) > 16:
+        raise RestoreConfigError(f"jobs must be 1..16, got {jobs!r}.")
+    if isinstance(timeout_seconds, bool) or int(timeout_seconds) < 1:
+        raise RestoreConfigError(f"timeout_seconds must be >= 1, got {timeout_seconds!r}.")
+    if _is_symlink_or_reparse(dump_path) or not dump_path.is_file():
+        raise RestoreSafetyError(
+            f"Refusing missing or symlinked dump archive '{dump_path}'.",
+            category="protected_target_violation",
+        )
+
+    # Confirm PGDMP magic via no-follow open prior to executing pg_restore
+    fd = _open_existing_nofollow_fd(dump_path, write=False)
+    with os.fdopen(fd, "rb") as fh:
+        magic = fh.read(len(_PGDMP_MAGIC))
+    if magic != _PGDMP_MAGIC:
+        raise RestoreArtifactError(
+            f"Restore archive '{dump_path}' lacks PostgreSQL custom-format 'PGDMP' header.",
+            category="corrupted_artifact",
+        )
+
+    started = time.monotonic()
+    pg_restore_exe = _resolve_executable(pg_restore_bin or target.pg_restore_bin)
+    secrets_list = target.secrets_for_redaction()
+    db_created = create_target_database_if_needed(target, preflight=preflight)
+    warnings: list[str] = []
+
+    try:
+        with _temporary_restore_pgpass_file(
+            target,
+            temp_root=Path(preflight.temp_workspace_root),
+        ) as pgpass_path:
+            child_env = os.environ.copy()
+            child_env.pop("PGPASSWORD", None)
+            if pgpass_path is not None:
+                child_env["PGPASSFILE"] = str(pgpass_path)
+            else:
+                child_env.pop("PGPASSFILE", None)
+
+            cmd = [
+                pg_restore_exe,
+                "--format=custom",
+                "--exit-on-error",
+                "--no-password",
+                "--verbose",
+                "-h",
+                target.host,
+                "-p",
+                str(target.port),
+                "-U",
+                target.admin_user,
+                "-d",
+                target.target_database,
+            ]
+            if no_owner:
+                cmd.append("--no-owner")
+            if int(jobs) > 1:
+                cmd.extend(["-j", str(int(jobs))])
+            cmd.append(str(dump_path))
+
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    env=child_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=int(timeout_seconds),
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RestoreTimeoutError(
+                    f"pg_restore exceeded {timeout_seconds}s timeout on '{target.target_database}'."
+                ) from exc
+
+        redacted_stderr = redact_restore_secrets(proc.stderr or "", extra_secrets=secrets_list)
+        if proc.returncode != 0 or _PG_ERRORS_IGNORED_RE.search(redacted_stderr):
+            cat = "partial_restore_aborted" if db_created else "pg_restore_failed"
+            raise RestoreExecutionError(
+                f"pg_restore failed on '{target.target_database}' (exit={proc.returncode}): "
+                f"{redacted_stderr.strip()[:500]}",
+                category=cat,
+            )
+
+        # Do NOT treat exit code 0 alone as sufficient: confirm restored user tables exist!
+        try:
+            with psycopg.connect(
+                **target.connect_kwargs(dbname=target.target_database),
+                autocommit=True,
+            ) as check_conn:
+                with check_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM pg_class c
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                          AND n.nspname NOT LIKE 'pg_toast%%'
+                          AND c.relkind IN ('r', 'p');
+                        """
+                    )
+                    restored_rel_count = int(cur.fetchone()[0])
+        except psycopg.Error as exc:
+            raise _classify_psycopg_error(exc, target=target, stage="post-restore relation check") from exc
+
+        if restored_rel_count < 1:
+            raise RestoreExecutionError(
+                f"pg_restore exited 0 on '{target.target_database}' but zero user tables were restored.",
+                category="pg_restore_failed",
+            )
+    except Exception:
+        if cleanup_failed_target_db and db_created:
+            _drop_disposable_target_database_on_abort(target, preflight=preflight)
+        raise
+
+    return DatabaseRestoreResult(
+        target_database=target.target_database,
+        database_created=db_created,
+        dump_path=str(dump_path),
+        pg_restore_exit_code=int(proc.returncode),
+        jobs=int(jobs),
+        no_owner=no_owner,
+        restored_relation_count=restored_rel_count,
+        duration_seconds=round(time.monotonic() - started, 4),
+        stderr_summary=redacted_stderr.strip()[:500],
+        warnings=warnings,
+    )

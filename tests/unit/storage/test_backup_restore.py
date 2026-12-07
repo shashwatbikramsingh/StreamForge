@@ -2245,3 +2245,302 @@ def test_m642_plaintext_limits_and_staging_atomicity(
     assert exc_max.value.category == "plaintext_limit_exceeded"
     monkeypatch.undo()
     assert list(temp_root.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# M6.4.3 & M6.4.4 — Database Restoration & Selective Globals Replay Tests
+# ---------------------------------------------------------------------------
+
+
+def test_m644_globals_selective_filter_and_cluster_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify bootstrap role/tablespace filtering, PGPASSFILE isolation, psql replay, and role check."""
+    temp_root = tmp_path / "restore_tmp"
+    temp_root.mkdir()
+    globals_sql = temp_root / "globals.sql"
+    globals_sql.write_text(
+        "--\n-- PostgreSQL database cluster dump\n--\n"
+        "\\restrict tok123\n"
+        "SET default_transaction_read_only = off;\n"
+        "CREATE ROLE postgres;\n"
+        "ALTER ROLE postgres WITH SUPERUSER INHERIT;\n"
+        "CREATE ROLE streamforge_reader;\n"
+        "ALTER ROLE streamforge_reader WITH NOSUPERUSER NOINHERIT NOCREATEROLE NOCREATEDB LOGIN;\n"
+        "CREATE ROLE streamforge_writer;\n"
+        "CREATE ROLE streamforge_backup_reader;\n"
+        "CREATE ROLE streamforge_backup;\n"
+        "GRANT streamforge_backup_reader TO streamforge_backup WITH INHERIT TRUE, SET FALSE;\n"
+        "CREATE TABLESPACE fast_ssd OWNER postgres LOCATION '/mnt/fast_ssd';\n"
+        "\\unrestrict tok123\n",
+        encoding="utf-8",
+    )
+
+    plan = rst.parse_and_filter_globals_sql(globals_sql)
+    assert "postgres" in plan.skipped_bootstrap_roles
+    assert "CREATE ROLE postgres" in plan.skipped_bootstrap_statements
+    assert "ALTER ROLE postgres" in plan.skipped_bootstrap_statements
+    assert "fast_ssd" in plan.skipped_tablespaces
+    assert plan.roles_to_restore == [
+        "streamforge_reader",
+        "streamforge_writer",
+        "streamforge_backup_reader",
+        "streamforge_backup",
+    ]
+    assert plan.memberships_to_restore == ["streamforge_backup_reader->streamforge_backup"]
+    assert "DO $sf_role$ BEGIN CREATE ROLE streamforge_reader;" in plan.rendered_sql
+    assert "CREATE ROLE postgres" not in plan.rendered_sql
+    assert "role_password_hashes_omitted" in plan.password_recovery_policy
+
+    # Unsafe cluster DDL in globals.sql fails closed
+    unsafe_globals = temp_root / "unsafe_globals.sql"
+    unsafe_globals.write_text(
+        "--\n-- PostgreSQL database cluster dump\n--\n"
+        "CREATE ROLE streamforge_reader;\n"
+        "ALTER SYSTEM SET shared_buffers = '1GB';\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(rst.RestoreSafetyError, match="unsupported or unsafe cluster statement"):
+        rst.parse_and_filter_globals_sql(unsafe_globals)
+
+    target = rst.RestoreTargetConfig(
+        host="127.0.0.1",
+        port=55432,
+        target_database="streamforge_restore_test",
+        admin_user="postgres",
+        password="RestoreAdminSecret!42",
+        temp_root=temp_root,
+        apply_globals=True,
+        disposable_container_name="sf_m64_pg_test",
+    )
+    non_isolated_report = rst.RestorePreflightReport(
+        target_host="127.0.0.1",
+        target_port=55432,
+        target_database="streamforge_restore_test",
+        maintenance_database="postgres",
+        admin_user="postgres",
+        server_version="PostgreSQL 16.16",
+        server_major=16,
+        pg_restore_version="pg_restore (PostgreSQL) 16.16",
+        pg_restore_major=16,
+        psql_version="psql (PostgreSQL) 16.16",
+        psql_major=16,
+        manifest_postgres_version="PostgreSQL 16.16",
+        version_compatible=True,
+        is_superuser=True,
+        can_create_db=True,
+        can_create_role=True,
+        target_database_exists=False,
+        target_database_empty=True,
+        existing_public_relations=[],
+        existing_user_objects=[],
+        emptiness_audit_categories={},
+        emptiness_policy=rst.EMPTY_TARGET_DATABASE_POLICY,
+        existing_cluster_databases=["postgres"],
+        existing_custom_roles=[],
+        apply_globals=True,
+        create_target_db=True,
+        disposable_isolation_verified=False,
+        disposable_provenance_method="disposable_isolation_disabled",
+        disposable_cluster_name=None,
+        disposable_container_summary=None,
+        verification_limits=[],
+        temp_workspace_root=str(temp_root),
+        temp_workspace_free_bytes=10_000_000,
+        required_min_free_bytes=0,
+        warnings=[],
+    )
+    with pytest.raises(rst.RestoreSafetyError, match="without verified disposable cluster isolation"):
+        rst.restore_globals_to_cluster(target, preflight=non_isolated_report, globals_path=globals_sql)
+
+    isolated_report = rst.RestorePreflightReport(**{**non_isolated_report.__dict__, "disposable_isolation_verified": True})
+    monkeypatch.setattr(rst, "_resolve_executable", lambda s: f"/usr/bin/{s}")
+    seen_env_pgpass: list[str] = []
+
+    def _ok_psql(cmd, **kwargs):
+        env = kwargs["env"]
+        assert "PGPASSWORD" not in env
+        assert "RestoreAdminSecret!42" not in " ".join(cmd)
+        pgpass = Path(env["PGPASSFILE"])
+        assert pgpass.is_file()
+        assert "RestoreAdminSecret!42" in pgpass.read_text(encoding="utf-8")
+        seen_env_pgpass.append(str(pgpass))
+        return subprocess.CompletedProcess(cmd, 0, stdout="DO\nGRANT ROLE\n", stderr="")
+
+    monkeypatch.setattr(rst.subprocess, "run", _ok_psql)
+    recorded_cursors: list[_FakeCursor] = []
+    monkeypatch.setattr(
+        rst.psycopg,
+        "connect",
+        lambda **_kw: _FakeConnection(
+            [
+                (
+                    "all",
+                    [
+                        ("streamforge_backup",),
+                        ("streamforge_backup_reader",),
+                        ("streamforge_reader",),
+                        ("streamforge_writer",),
+                    ],
+                )
+            ],
+            recorded_cursors,
+        ),
+    )
+
+    res = rst.restore_globals_to_cluster(target, preflight=isolated_report, globals_path=globals_sql)
+    assert res.exit_code == 0
+    assert res.verified_roles_present == [
+        "streamforge_backup",
+        "streamforge_backup_reader",
+        "streamforge_reader",
+        "streamforge_writer",
+    ]
+    assert not Path(seen_env_pgpass[0]).exists()
+
+    # If a role is missing despite psql exit 0, fail closed!
+    monkeypatch.setattr(
+        rst.psycopg,
+        "connect",
+        lambda **_kw: _FakeConnection([("all", [("streamforge_reader",)])], recorded_cursors),
+    )
+    with pytest.raises(rst.RestoreExecutionError, match="absent from pg_roles") as exc_miss:
+        rst.restore_globals_to_cluster(target, preflight=isolated_report, globals_path=globals_sql)
+    assert exc_miss.value.category == "globals_restore_failed"
+
+
+def test_m643_database_archive_restore_pgpass_and_failure_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify database creation, pg_restore execution, PGPASSFILE cleanup, table check, and partial cleanup."""
+    temp_root = tmp_path / "restore_tmp"
+    temp_root.mkdir()
+    dump_path = tmp_path / "database.dump"
+    dump_path.write_bytes(b"PGDMP\x01\x0e\x00" + (b"\x22" * 512))
+
+    target = rst.RestoreTargetConfig(
+        host="127.0.0.1",
+        port=55432,
+        target_database="streamforge_restore_test",
+        admin_user="postgres",
+        password="DbRestoreSecret:99!",
+        temp_root=temp_root,
+        disposable_container_name="sf_m64_pg_test",
+    )
+    preflight = rst.RestorePreflightReport(
+        target_host="127.0.0.1",
+        target_port=55432,
+        target_database="streamforge_restore_test",
+        maintenance_database="postgres",
+        admin_user="postgres",
+        server_version="PostgreSQL 16.16",
+        server_major=16,
+        pg_restore_version="pg_restore (PostgreSQL) 16.16",
+        pg_restore_major=16,
+        psql_version="psql (PostgreSQL) 16.16",
+        psql_major=16,
+        manifest_postgres_version="PostgreSQL 16.16",
+        version_compatible=True,
+        is_superuser=True,
+        can_create_db=True,
+        can_create_role=True,
+        target_database_exists=False,
+        target_database_empty=True,
+        existing_public_relations=[],
+        existing_user_objects=[],
+        emptiness_audit_categories={},
+        emptiness_policy=rst.EMPTY_TARGET_DATABASE_POLICY,
+        existing_cluster_databases=["postgres"],
+        existing_custom_roles=[],
+        apply_globals=False,
+        create_target_db=True,
+        disposable_isolation_verified=True,
+        disposable_provenance_method="docker_container_and_network_inspect_plus_clean_cluster",
+        disposable_cluster_name=None,
+        disposable_container_summary=None,
+        verification_limits=[],
+        temp_workspace_root=str(temp_root),
+        temp_workspace_free_bytes=10_000_000,
+        required_min_free_bytes=0,
+        warnings=[],
+    )
+
+    monkeypatch.setattr(rst, "_resolve_executable", lambda s: f"/usr/bin/{s}")
+    seen_pgpass: list[str] = []
+
+    class _TrackingConn:
+        def __init__(self, responses, sql_log: list[str]) -> None:
+            self._responses = list(responses)
+            self._sql_log = sql_log
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return None
+
+        def cursor(self):
+            resp = self._responses
+            log = self._sql_log
+
+            class _C:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return None
+
+                def execute(self, q, _p=None):
+                    log.append(str(q))
+
+                def fetchone(self):
+                    return resp.pop(0)[1]
+
+            return _C()
+
+    sql_log: list[str] = []
+    conn_queue = iter([[("one", None)], [("one", (4,))]])
+    monkeypatch.setattr(rst.psycopg, "connect", lambda **_kw: _TrackingConn(next(conn_queue), sql_log))
+
+    def _ok_pg_restore(cmd, **kwargs):
+        env = kwargs["env"]
+        assert "PGPASSWORD" not in env
+        assert "--exit-on-error" in cmd
+        assert "DbRestoreSecret:99!" not in " ".join(cmd)
+        pgpass = Path(env["PGPASSFILE"])
+        # Confirm colon escaping in .pgpass works
+        assert "DbRestoreSecret\\:99!" in pgpass.read_text(encoding="utf-8")
+        seen_pgpass.append(str(pgpass))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="pg_restore: finished cleanly\n")
+
+    monkeypatch.setattr(rst.subprocess, "run", _ok_pg_restore)
+    res = rst.restore_database_archive(target, preflight=preflight, dump_path=dump_path)
+    assert res.database_created is True
+    assert res.restored_relation_count == 4
+    assert not Path(seen_pgpass[0]).exists()
+
+    # Exit 0 with zero user relations OR 'errors ignored on restore' fails closed & cleans up disposable DB!
+    sql_log.clear()
+    conn_zero = iter([[("one", None)], [("one", (0,))], [("one", None)]])
+    monkeypatch.setattr(rst.psycopg, "connect", lambda **_kw: _TrackingConn(next(conn_zero), sql_log))
+    with pytest.raises(rst.RestoreExecutionError, match="zero user tables were restored"):
+        rst.restore_database_archive(target, preflight=preflight, dump_path=dump_path)
+    assert any("DROP DATABASE IF EXISTS" in s for s in sql_log)
+
+    sql_log.clear()
+    conn_err = iter([[("one", None)], [("one", None)]])
+    monkeypatch.setattr(rst.psycopg, "connect", lambda **_kw: _TrackingConn(next(conn_err), sql_log))
+    monkeypatch.setattr(
+        rst.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 0, stdout="", stderr="WARNING: errors ignored on restore: 2 DbRestoreSecret:99!\n"
+        ),
+    )
+    with pytest.raises(rst.RestoreExecutionError) as exc_partial:
+        rst.restore_database_archive(target, preflight=preflight, dump_path=dump_path)
+    assert exc_partial.value.category == "partial_restore_aborted"
+    assert "DbRestoreSecret:99!" not in str(exc_partial.value)
+    assert any("DROP DATABASE IF EXISTS" in s for s in sql_log)
