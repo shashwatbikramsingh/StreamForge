@@ -4665,3 +4665,645 @@ def restore_database_archive(
         stderr_summary=redacted_stderr.strip()[:500],
         warnings=warnings,
     )
+
+
+# ---------------------------------------------------------------------------
+# M6.4.5 — Recovery Validation & Equivalence (Schema, Digests, ACLs, Sequences)
+# ---------------------------------------------------------------------------
+
+NON_COMPARABLE_RESTORE_DIFFERENCES: tuple[str, ...] = (
+    "PostgreSQL internal planner/vacuum statistics (pg_stat_user_tables, pg_stat_all_indexes, dead tuples).",
+    "Physical heap layout, MVCC tuple headers (xmin/xmax/ctid), and relation byte sizes.",
+    "Internal TOAST chunk OIDs and sequence cache preallocation slots.",
+    "Cluster role password hashes when globals.sql was generated with pg_dumpall --no-role-passwords.",
+)
+
+
+@dataclass(frozen=True)
+class EquivalenceTableDigest:
+    """Canonical structural, security, and row-digest summary for one restored table."""
+
+    schema: str
+    table: str
+    row_count: int
+    row_digest_sha256: str
+    owner: str
+    acl: tuple[str, ...] = ()
+    role_privileges: Mapping[str, Mapping[str, bool]] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "table": self.table,
+            "row_count": self.row_count,
+            "row_digest_sha256": self.row_digest_sha256,
+            "owner": self.owner,
+            "acl": list(self.acl),
+            "role_privileges": {
+                role: dict(privs) for role, privs in sorted(self.role_privileges.items())
+            },
+        }
+
+
+@dataclass(frozen=True)
+class EquivalenceColumnSpec:
+    """Normalized column definition for schema equivalence comparison."""
+
+    schema: str
+    table: str
+    column: str
+    data_type: str
+    not_null: bool
+    default_expr: Optional[str]
+
+
+@dataclass(frozen=True)
+class EquivalenceIndexSpec:
+    """Normalized index definition for equivalence comparison."""
+
+    schema: str
+    table: str
+    index_name: str
+    indexdef: str
+
+
+@dataclass(frozen=True)
+class EquivalenceConstraintSpec:
+    """Normalized table constraint definition for equivalence comparison."""
+
+    schema: str
+    table: str
+    constraint_name: str
+    contype: str
+    constraintdef: str
+
+
+@dataclass(frozen=True)
+class EquivalenceSequenceSpec:
+    """Sequence ownership and state snapshot."""
+
+    schema: str
+    sequence_name: str
+    last_value: Optional[int]
+    is_called: Optional[bool]
+    owner: str
+
+
+@dataclass(frozen=True)
+class RestoreEquivalenceSnapshot:
+    """Deterministic logical snapshot of a PostgreSQL database for equivalence checks."""
+
+    database: str
+    captured_at_utc: str
+    schemas: Mapping[str, str]
+    extensions: tuple[tuple[str, str, str], ...]
+    tables: tuple[EquivalenceTableDigest, ...]
+    columns: tuple[EquivalenceColumnSpec, ...]
+    indexes: tuple[EquivalenceIndexSpec, ...]
+    constraints: tuple[EquivalenceConstraintSpec, ...]
+    sequences: tuple[EquivalenceSequenceSpec, ...]
+    alembic_revisions: tuple[str, ...] = ()
+
+    @property
+    def total_rows(self) -> int:
+        return sum(t.row_count for t in self.tables)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "database": self.database,
+            "captured_at_utc": self.captured_at_utc,
+            "schemas": dict(self.schemas),
+            "extensions": [list(ext) for ext in self.extensions],
+            "tables": [t.to_dict() for t in self.tables],
+            "columns": [asdict(c) for c in self.columns],
+            "indexes": [asdict(i) for i in self.indexes],
+            "constraints": [asdict(c) for c in self.constraints],
+            "sequences": [asdict(s) for s in self.sequences],
+            "alembic_revisions": list(self.alembic_revisions),
+        }
+
+
+@dataclass(frozen=True)
+class EquivalenceValidationResult:
+    """Structured result of M6.4.5 source-vs-restored database validation."""
+
+    matched: bool
+    source_database: Optional[str]
+    target_database: str
+    table_count: int
+    total_rows: int
+    index_count: int
+    constraint_count: int
+    sequence_count: int
+    differences: tuple[str, ...] = ()
+    non_comparable_notes: tuple[str, ...] = NON_COMPARABLE_RESTORE_DIFFERENCES
+    duration_seconds: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "matched": self.matched,
+            "source_database": self.source_database,
+            "target_database": self.target_database,
+            "table_count": self.table_count,
+            "total_rows": self.total_rows,
+            "index_count": self.index_count,
+            "constraint_count": self.constraint_count,
+            "sequence_count": self.sequence_count,
+            "differences": list(self.differences),
+            "non_comparable_notes": list(self.non_comparable_notes),
+            "duration_seconds": self.duration_seconds,
+        }
+
+
+def _normalize_acl_tuple(raw_acl: Any) -> tuple[str, ...]:
+    if raw_acl is None:
+        return ()
+    if isinstance(raw_acl, (list, tuple)):
+        return tuple(sorted(str(item) for item in raw_acl))
+    return (str(raw_acl),)
+
+
+def _compute_deterministic_table_digest(
+    cur: Any,
+    *,
+    schema: str,
+    table: str,
+    order_columns: Sequence[str],
+) -> tuple[int, str]:
+    """Compute row count and ordered SHA-256 content digest for a table.
+
+    Row counts alone cannot detect swapped or altered records. Ordering rows by
+    primary key (or all column values) and hashing canonical row payloads detects
+    content drift with bounded streaming memory.
+    """
+    tbl_ident = pg_sql.SQL("{}.{}").format(pg_sql.Identifier(schema), pg_sql.Identifier(table))
+    if order_columns:
+        order_expr = pg_sql.SQL(", ").join(
+            pg_sql.SQL("{} ASC NULLS LAST").format(pg_sql.Identifier(col))
+            for col in order_columns
+        )
+        query = pg_sql.SQL(
+            "SELECT row_to_json(t)::text FROM (SELECT * FROM {tbl} ORDER BY {order}) AS t;"
+        ).format(tbl=tbl_ident, order=order_expr)
+    else:
+        query = pg_sql.SQL(
+            "SELECT row_to_json(t)::text FROM (SELECT * FROM {tbl}) AS t;"
+        ).format(tbl=tbl_ident)
+
+    cur.execute(query)
+    hasher = hashlib.sha256()
+    row_count = 0
+    while True:
+        batch = cur.fetchmany(500)
+        if not batch:
+            break
+        for row in batch:
+            row_count += 1
+            payload = row[0] if isinstance(row[0], str) else json.dumps(row[0], sort_keys=True, default=str)
+            hasher.update(payload.encode("utf-8"))
+            hasher.update(b"\n")
+    return row_count, hasher.hexdigest()
+
+
+def capture_database_equivalence_snapshot(
+    conn_kwargs: Mapping[str, Any],
+    *,
+    database: str,
+    expected_roles: Sequence[str] = ("streamforge_writer", "streamforge_reader"),
+) -> RestoreEquivalenceSnapshot:
+    """Capture schemas, extensions, columns, indexes, constraints, sequences, ACLs, and row digests."""
+    kwargs = dict(conn_kwargs)
+    kwargs["dbname"] = database
+
+    with psycopg.connect(**kwargs, autocommit=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute("BEGIN TRANSACTION READ ONLY;")
+
+            cur.execute(
+                """
+                SELECT n.nspname, pg_get_userbyid(n.nspowner)
+                FROM pg_namespace n
+                WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                  AND n.nspname NOT LIKE 'pg_toast%%'
+                ORDER BY n.nspname;
+                """
+            )
+            schemas = {str(r[0]): str(r[1]) for r in (cur.fetchall() or [])}
+
+            cur.execute(
+                """
+                SELECT e.extname, n.nspname, e.extversion
+                FROM pg_extension e
+                JOIN pg_namespace n ON n.oid = e.extnamespace
+                ORDER BY e.extname;
+                """
+            )
+            extensions = tuple((str(r[0]), str(r[1]), str(r[2])) for r in (cur.fetchall() or []))
+
+            cur.execute(
+                """
+                SELECT n.nspname, c.relname, pg_get_userbyid(c.relowner), c.relacl::text[]
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                  AND n.nspname NOT LIKE 'pg_toast%%'
+                  AND c.relkind IN ('r', 'p')
+                ORDER BY n.nspname, c.relname;
+                """
+            )
+            raw_tables = cur.fetchall() or []
+
+            cur.execute(
+                """
+                SELECT n.nspname, c.relname, a.attname,
+                       format_type(a.atttypid, a.atttypmod),
+                       a.attnotnull,
+                       pg_get_expr(ad.adbin, ad.adrelid)
+                FROM pg_attribute a
+                JOIN pg_class c ON c.oid = a.attrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+                WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                  AND n.nspname NOT LIKE 'pg_toast%%'
+                  AND c.relkind IN ('r', 'p')
+                  AND a.attnum > 0
+                  AND NOT a.attisdropped
+                ORDER BY n.nspname, c.relname, a.attnum;
+                """
+            )
+            raw_columns = cur.fetchall() or []
+            columns: list[EquivalenceColumnSpec] = []
+            columns_by_table: dict[tuple[str, str], list[str]] = {}
+            for row in raw_columns:
+                spec = EquivalenceColumnSpec(
+                    schema=str(row[0]),
+                    table=str(row[1]),
+                    column=str(row[2]),
+                    data_type=str(row[3]),
+                    not_null=bool(row[4]),
+                    default_expr=str(row[5]) if row[5] is not None else None,
+                )
+                columns.append(spec)
+                columns_by_table.setdefault((spec.schema, spec.table), []).append(spec.column)
+
+            cur.execute(
+                """
+                SELECT n.nspname, c.relname, a.attname, array_position(con.conkey, a.attnum) AS pk_pos
+                FROM pg_constraint con
+                JOIN pg_class c ON c.oid = con.conrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(con.conkey)
+                WHERE con.contype = 'p'
+                  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                  AND n.nspname NOT LIKE 'pg_toast%%'
+                ORDER BY n.nspname, c.relname, pk_pos;
+                """
+            )
+            pk_cols_by_table: dict[tuple[str, str], list[str]] = {}
+            for row in (cur.fetchall() or []):
+                pk_cols_by_table.setdefault((str(row[0]), str(row[1])), []).append(str(row[2]))
+
+            cur.execute(
+                "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s) ORDER BY rolname;",
+                (list(expected_roles),),
+            )
+            existing_roles = [str(r[0]) for r in (cur.fetchall() or [])]
+
+            table_digests: list[EquivalenceTableDigest] = []
+            for row in raw_tables:
+                schema_name = str(row[0])
+                table_name = str(row[1])
+                owner = str(row[2])
+                acl = _normalize_acl_tuple(row[3])
+                order_cols = pk_cols_by_table.get((schema_name, table_name)) or columns_by_table.get(
+                    (schema_name, table_name), []
+                )
+                row_count, row_digest = _compute_deterministic_table_digest(
+                    cur,
+                    schema=schema_name,
+                    table=table_name,
+                    order_columns=order_cols,
+                )
+                role_privs: dict[str, dict[str, bool]] = {}
+                qualified = f'"{schema_name}"."{table_name}"'
+                for role in existing_roles:
+                    cur.execute(
+                        """
+                        SELECT has_table_privilege(%s, %s, 'SELECT'),
+                               has_table_privilege(%s, %s, 'INSERT'),
+                               has_table_privilege(%s, %s, 'UPDATE'),
+                               has_table_privilege(%s, %s, 'DELETE');
+                        """,
+                        (role, qualified, role, qualified, role, qualified, role, qualified),
+                    )
+                    p = cur.fetchone()
+                    role_privs[role] = {
+                        "SELECT": bool(p[0]),
+                        "INSERT": bool(p[1]),
+                        "UPDATE": bool(p[2]),
+                        "DELETE": bool(p[3]),
+                    }
+                table_digests.append(
+                    EquivalenceTableDigest(
+                        schema=schema_name,
+                        table=table_name,
+                        row_count=row_count,
+                        row_digest_sha256=row_digest,
+                        owner=owner,
+                        acl=acl,
+                        role_privileges=role_privs,
+                    )
+                )
+
+            cur.execute(
+                """
+                SELECT schemaname, tablename, indexname, indexdef
+                FROM pg_indexes
+                WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+                  AND schemaname NOT LIKE 'pg_toast%%'
+                ORDER BY schemaname, tablename, indexname;
+                """
+            )
+            indexes = tuple(
+                EquivalenceIndexSpec(
+                    schema=str(r[0]),
+                    table=str(r[1]),
+                    index_name=str(r[2]),
+                    indexdef=str(r[3]),
+                )
+                for r in (cur.fetchall() or [])
+            )
+
+            cur.execute(
+                """
+                SELECT n.nspname, c.relname, con.conname, con.contype::text, pg_get_constraintdef(con.oid)
+                FROM pg_constraint con
+                JOIN pg_class c ON c.oid = con.conrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                  AND n.nspname NOT LIKE 'pg_toast%%'
+                ORDER BY n.nspname, c.relname, con.conname;
+                """
+            )
+            constraints = tuple(
+                EquivalenceConstraintSpec(
+                    schema=str(r[0]),
+                    table=str(r[1]),
+                    constraint_name=str(r[2]),
+                    contype=str(r[3]),
+                    constraintdef=str(r[4]),
+                )
+                for r in (cur.fetchall() or [])
+            )
+
+            cur.execute(
+                """
+                SELECT n.nspname, c.relname, pg_get_userbyid(c.relowner)
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                  AND n.nspname NOT LIKE 'pg_toast%%'
+                  AND c.relkind = 'S'
+                ORDER BY n.nspname, c.relname;
+                """
+            )
+            seq_rows = cur.fetchall() or []
+            sequences: list[EquivalenceSequenceSpec] = []
+            for seq_row in seq_rows:
+                seq_schema = str(seq_row[0])
+                seq_name = str(seq_row[1])
+                seq_owner = str(seq_row[2])
+                cur.execute(
+                    pg_sql.SQL("SELECT last_value, is_called FROM {}.{};").format(
+                        pg_sql.Identifier(seq_schema),
+                        pg_sql.Identifier(seq_name),
+                    )
+                )
+                seq_state = cur.fetchone()
+                sequences.append(
+                    EquivalenceSequenceSpec(
+                        schema=seq_schema,
+                        sequence_name=seq_name,
+                        last_value=int(seq_state[0]) if seq_state and seq_state[0] is not None else None,
+                        is_called=bool(seq_state[1]) if seq_state and seq_state[1] is not None else None,
+                        owner=seq_owner,
+                    )
+                )
+
+            alembic_revisions: tuple[str, ...] = ()
+            if any(t.schema == "public" and t.table == "alembic_version" for t in table_digests):
+                cur.execute("SELECT version_num FROM public.alembic_version ORDER BY version_num;")
+                alembic_revisions = tuple(str(r[0]) for r in (cur.fetchall() or []))
+
+            conn.rollback()
+
+    return RestoreEquivalenceSnapshot(
+        database=database,
+        captured_at_utc=datetime.now(timezone.utc).isoformat(),
+        schemas=schemas,
+        extensions=extensions,
+        tables=tuple(table_digests),
+        columns=tuple(columns),
+        indexes=indexes,
+        constraints=constraints,
+        sequences=tuple(sequences),
+        alembic_revisions=alembic_revisions,
+    )
+
+
+def compare_equivalence_snapshots(
+    source: RestoreEquivalenceSnapshot,
+    restored: RestoreEquivalenceSnapshot,
+    *,
+    ignore_tables: Sequence[str] = (),
+    check_sequences: bool = True,
+    check_permissions: bool = True,
+) -> EquivalenceValidationResult:
+    """Compare source and restored logical snapshots across structure, digests, ACLs, and sequences."""
+    started = time.monotonic()
+    diffs: list[str] = []
+    ignored = set(ignore_tables)
+
+    if dict(source.schemas) != dict(restored.schemas):
+        if check_permissions or set(source.schemas.keys()) != set(restored.schemas.keys()):
+            diffs.append(
+                f"Schema mismatch: source={dict(source.schemas)} vs restored={dict(restored.schemas)}"
+            )
+
+    if source.extensions != restored.extensions:
+        diffs.append(
+            f"Extensions mismatch: source={source.extensions} vs restored={restored.extensions}"
+        )
+
+    src_tables = {
+        f"{t.schema}.{t.table}": t
+        for t in source.tables
+        if f"{t.schema}.{t.table}" not in ignored and t.table not in ignored
+    }
+    dst_tables = {
+        f"{t.schema}.{t.table}": t
+        for t in restored.tables
+        if f"{t.schema}.{t.table}" not in ignored and t.table not in ignored
+    }
+    if set(src_tables.keys()) != set(dst_tables.keys()):
+        missing = sorted(set(src_tables.keys()) - set(dst_tables.keys()))
+        extra = sorted(set(dst_tables.keys()) - set(src_tables.keys()))
+        diffs.append(f"Table set mismatch: missing={missing}, extra={extra}")
+
+    for fq in sorted(set(src_tables.keys()) & set(dst_tables.keys())):
+        st = src_tables[fq]
+        dt = dst_tables[fq]
+        if st.row_count != dt.row_count:
+            diffs.append(f"Row count mismatch on {fq}: source={st.row_count} vs restored={dt.row_count}")
+        if st.row_digest_sha256 != dt.row_digest_sha256:
+            diffs.append(
+                f"Row content digest mismatch on {fq}: source={st.row_digest_sha256[:16]} vs restored={dt.row_digest_sha256[:16]}"
+            )
+        if check_permissions:
+            if st.owner != dt.owner:
+                diffs.append(f"Owner mismatch on {fq}: source={st.owner} vs restored={dt.owner}")
+            if st.acl != dt.acl:
+                diffs.append(f"ACL mismatch on {fq}: source={st.acl} vs restored={dt.acl}")
+            if {k: dict(v) for k, v in st.role_privileges.items()} != {
+                k: dict(v) for k, v in dt.role_privileges.items()
+            }:
+                diffs.append(
+                    f"Role privileges mismatch on {fq}: source={dict(st.role_privileges)} vs restored={dict(dt.role_privileges)}"
+                )
+
+    src_cols = [c for c in source.columns if f"{c.schema}.{c.table}" not in ignored and c.table not in ignored]
+    dst_cols = [c for c in restored.columns if f"{c.schema}.{c.table}" not in ignored and c.table not in ignored]
+    if src_cols != dst_cols:
+        diffs.append(f"Column schema mismatch: {len(src_cols)} source columns vs {len(dst_cols)} restored columns")
+
+    src_idx = {
+        f"{i.schema}.{i.table}.{i.index_name}": i.indexdef
+        for i in source.indexes
+        if f"{i.schema}.{i.table}" not in ignored and i.table not in ignored
+    }
+    dst_idx = {
+        f"{i.schema}.{i.table}.{i.index_name}": i.indexdef
+        for i in restored.indexes
+        if f"{i.schema}.{i.table}" not in ignored and i.table not in ignored
+    }
+    if src_idx != dst_idx:
+        missing_idx = sorted(set(src_idx) - set(dst_idx))
+        extra_idx = sorted(set(dst_idx) - set(src_idx))
+        changed_idx = sorted(k for k in (set(src_idx) & set(dst_idx)) if src_idx[k] != dst_idx[k])
+        diffs.append(f"Index mismatch: missing={missing_idx}, extra={extra_idx}, changed={changed_idx}")
+
+    src_con = {
+        f"{c.schema}.{c.table}.{c.constraint_name}": (c.contype, c.constraintdef)
+        for c in source.constraints
+        if f"{c.schema}.{c.table}" not in ignored and c.table not in ignored
+    }
+    dst_con = {
+        f"{c.schema}.{c.table}.{c.constraint_name}": (c.contype, c.constraintdef)
+        for c in restored.constraints
+        if f"{c.schema}.{c.table}" not in ignored and c.table not in ignored
+    }
+    if src_con != dst_con:
+        diffs.append("Constraint mismatch between source and restored schemas.")
+
+    if check_sequences:
+        src_seq = {f"{s.schema}.{s.sequence_name}": s for s in source.sequences}
+        dst_seq = {f"{s.schema}.{s.sequence_name}": s for s in restored.sequences}
+        if set(src_seq.keys()) != set(dst_seq.keys()):
+            diffs.append("Sequence set mismatch between source and restored schemas.")
+        else:
+            for sk in sorted(src_seq.keys()):
+                ss, ds = src_seq[sk], dst_seq[sk]
+                if ss.last_value != ds.last_value or ss.is_called != ds.is_called:
+                    diffs.append(
+                        f"Sequence state mismatch on {sk}: "
+                        f"source=({ss.last_value},{ss.is_called}) vs restored=({ds.last_value},{ds.is_called})"
+                    )
+                if check_permissions and ss.owner != ds.owner:
+                    diffs.append(f"Sequence owner mismatch on {sk}: source={ss.owner} vs restored={ds.owner}")
+
+    if source.alembic_revisions != restored.alembic_revisions:
+        diffs.append(
+            f"Alembic revision mismatch: source={source.alembic_revisions} vs restored={restored.alembic_revisions}"
+        )
+
+    return EquivalenceValidationResult(
+        matched=(len(diffs) == 0),
+        source_database=source.database,
+        target_database=restored.database,
+        table_count=len(dst_tables),
+        total_rows=sum(t.row_count for t in dst_tables.values()),
+        index_count=len(dst_idx),
+        constraint_count=len(dst_con),
+        sequence_count=len(restored.sequences),
+        differences=tuple(diffs),
+        duration_seconds=round(time.monotonic() - started, 4),
+    )
+
+
+def validate_restored_database_equivalence(
+    target: RestoreTargetConfig,
+    *,
+    preflight: RestorePreflightReport,
+    source_snapshot: Optional[RestoreEquivalenceSnapshot] = None,
+    expected_tables: Sequence[str] = (),
+    expected_alembic_revision: Optional[str] = None,
+    ignore_tables: Sequence[str] = (),
+    check_sequences: bool = True,
+    check_permissions: bool = True,
+) -> EquivalenceValidationResult:
+    """Validate restored database against a source snapshot or expected canonical invariants."""
+    target.validate()
+    if not preflight.version_compatible:
+        raise RestoreCompatibilityError(
+            "Cannot run equivalence validation without compatible PostgreSQL versions in preflight."
+        )
+    if target.disposable_isolation_required and not preflight.disposable_isolation_verified:
+        raise RestoreSafetyError(
+            "Cannot run equivalence validation without verified disposable-target isolation in preflight."
+        )
+
+    started = time.monotonic()
+    restored = capture_database_equivalence_snapshot(
+        target.connect_kwargs(dbname=target.target_database),
+        database=target.target_database,
+    )
+
+    diffs: list[str] = []
+    if source_snapshot is not None:
+        result = compare_equivalence_snapshots(
+            source_snapshot,
+            restored,
+            ignore_tables=ignore_tables,
+            check_sequences=check_sequences,
+            check_permissions=check_permissions,
+        )
+        diffs.extend(result.differences)
+
+    restored_table_names = {t.table for t in restored.tables}
+    missing_expected = [tbl for tbl in expected_tables if tbl not in restored_table_names]
+    if missing_expected:
+        diffs.append(f"Expected tables missing in restored DB: {missing_expected}")
+
+    if expected_alembic_revision is not None and expected_alembic_revision not in restored.alembic_revisions:
+        diffs.append(
+            f"Expected Alembic revision '{expected_alembic_revision}' missing; got {restored.alembic_revisions}"
+        )
+
+    final_result = EquivalenceValidationResult(
+        matched=(len(diffs) == 0),
+        source_database=source_snapshot.database if source_snapshot else None,
+        target_database=restored.database,
+        table_count=len(restored.tables),
+        total_rows=restored.total_rows,
+        index_count=len(restored.indexes),
+        constraint_count=len(restored.constraints),
+        sequence_count=len(restored.sequences),
+        differences=tuple(diffs),
+        duration_seconds=round(time.monotonic() - started, 4),
+    )
+    if not final_result.matched:
+        raise RestoreValidationError(
+            "Restored database failed M6.4.5 equivalence validation: "
+            + "; ".join(final_result.differences)
+        )
+    return final_result

@@ -2544,3 +2544,191 @@ def test_m643_database_archive_restore_pgpass_and_failure_cleanup(
     assert exc_partial.value.category == "partial_restore_aborted"
     assert "DbRestoreSecret:99!" not in str(exc_partial.value)
     assert any("DROP DATABASE IF EXISTS" in s for s in sql_log)
+
+
+def test_m645_capture_snapshot_and_detect_swapped_row_digest_acl_and_sequence_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify read-only snapshot capture, row content digests beyond counts, ACLs, indexes, and sequences."""
+
+    def _make_conn(rows_processed: list[tuple[str]], *, seq_val: int = 42, idx_name: str = "idx_processed_events_ingested_at"):
+        class _SnapCursor:
+            def __init__(self) -> None:
+                self._fetchall_data: list[Any] = []
+                self._fetchone_data: Any = None
+                self._stream_batches: list[list[Any]] = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def execute(self, query, params=None):
+                q = str(query)
+                self._fetchall_data = []
+                self._fetchone_data = None
+                self._stream_batches = []
+                if "BEGIN TRANSACTION READ ONLY" in q:
+                    return
+                if "FROM pg_namespace n" in q and "pg_get_userbyid" in q:
+                    self._fetchall_data = [("public", "postgres")]
+                elif "FROM pg_extension e" in q:
+                    self._fetchall_data = [("plpgsql", "pg_catalog", "1.0")]
+                elif "c.relacl::text[]" in q:
+                    self._fetchall_data = [
+                        ("public", "processed_events", "postgres", ["postgres=arwdDxt/postgres", "streamforge_reader=r/postgres"]),
+                        ("public", "alembic_version", "postgres", ["postgres=arwdDxt/postgres"]),
+                    ]
+                elif "FROM pg_attribute a" in q and "format_type" in q:
+                    self._fetchall_data = [
+                        ("public", "processed_events", "id", "bigint", True, "nextval('processed_events_id_seq'::regclass)"),
+                        ("public", "processed_events", "event_id", "text", True, None),
+                        ("public", "alembic_version", "version_num", "character varying(32)", True, None),
+                    ]
+                elif "con.contype = 'p'" in q:
+                    self._fetchall_data = [
+                        ("public", "processed_events", "id", 1),
+                        ("public", "alembic_version", "version_num", 1),
+                    ]
+                elif "FROM pg_roles WHERE rolname = ANY" in q:
+                    self._fetchall_data = [("streamforge_reader",), ("streamforge_writer",)]
+                elif "row_to_json(t)::text" in q and "processed_events" in q:
+                    self._stream_batches = [rows_processed[:1], rows_processed[1:], []]
+                elif "row_to_json(t)::text" in q and "alembic_version" in q:
+                    self._stream_batches = [[('{"version_num":"m5_001"}',)], []]
+                elif "has_table_privilege" in q:
+                    role = params[0]
+                    if role == "streamforge_writer":
+                        self._fetchone_data = (True, True, True, False)
+                    else:
+                        self._fetchone_data = (True, False, False, False)
+                elif "FROM pg_indexes" in q:
+                    self._fetchall_data = [
+                        ("public", "processed_events", idx_name, f"CREATE INDEX {idx_name} ON public.processed_events USING btree (id)")
+                    ]
+                elif "FROM pg_constraint con" in q:
+                    self._fetchall_data = [
+                        ("public", "processed_events", "processed_events_pkey", "p", "PRIMARY KEY (id)")
+                    ]
+                elif "c.relkind = 'S'" in q:
+                    self._fetchall_data = [("public", "processed_events_id_seq", "postgres")]
+                elif "SELECT last_value, is_called FROM" in q:
+                    self._fetchone_data = (seq_val, True)
+                elif "FROM public.alembic_version" in q:
+                    self._fetchall_data = [("m5_001",)]
+
+            def fetchall(self):
+                return self._fetchall_data
+
+            def fetchone(self):
+                return self._fetchone_data
+
+            def fetchmany(self, _n: int):
+                return self._stream_batches.pop(0) if self._stream_batches else []
+
+        class _SnapConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def cursor(self):
+                return _SnapCursor()
+
+            def rollback(self):
+                return None
+
+        return _SnapConn()
+
+    monkeypatch.setattr(
+        rst.psycopg,
+        "connect",
+        lambda **_kw: _make_conn([('{"id":1,"event_id":"ev-1"}',), ('{"id":2,"event_id":"ev-2"}',)]),
+    )
+    source_snap = rst.capture_database_equivalence_snapshot({"host": "src"}, database="streamforge_src")
+    restored_same = rst.capture_database_equivalence_snapshot({"host": "dst"}, database="streamforge_restore_test")
+
+    eq_ok = rst.compare_equivalence_snapshots(source_snap, restored_same)
+    assert eq_ok.matched is True
+    assert eq_ok.total_rows == 3
+    assert eq_ok.index_count == 1
+    assert len(eq_ok.non_comparable_notes) >= 3
+
+    # Identical row count (2 == 2), swapped/corrupted content + drifted sequence + drifted index must FAIL!
+    monkeypatch.setattr(
+        rst.psycopg,
+        "connect",
+        lambda **_kw: _make_conn(
+            [('{"id":1,"event_id":"ev-1"}',), ('{"id":2,"event_id":"ev-CORRUPT"}',)],
+            seq_val=41,
+            idx_name="idx_other",
+        ),
+    )
+    drifted_snap = rst.capture_database_equivalence_snapshot({"host": "dst"}, database="streamforge_restore_test")
+    eq_bad = rst.compare_equivalence_snapshots(source_snap, drifted_snap)
+    assert eq_bad.matched is False
+    joined_diffs = "\n".join(eq_bad.differences)
+    assert "Row content digest mismatch on public.processed_events" in joined_diffs
+    assert "Sequence state mismatch on public.processed_events_id_seq" in joined_diffs
+    assert "Index mismatch" in joined_diffs
+
+    temp_root = tmp_path / "restore_tmp"
+    temp_root.mkdir()
+    target = rst.RestoreTargetConfig(
+        host="127.0.0.1",
+        port=55432,
+        target_database="streamforge_restore_test",
+        admin_user="postgres",
+        password="DbRestoreSecret:99!",
+        temp_root=temp_root,
+        disposable_container_name="sf_m64_pg_test",
+    )
+    preflight = rst.RestorePreflightReport(
+        target_host="127.0.0.1",
+        target_port=55432,
+        target_database="streamforge_restore_test",
+        maintenance_database="postgres",
+        admin_user="postgres",
+        server_version="PostgreSQL 16.16",
+        server_major=16,
+        pg_restore_version="pg_restore (PostgreSQL) 16.16",
+        pg_restore_major=16,
+        psql_version="psql (PostgreSQL) 16.16",
+        psql_major=16,
+        manifest_postgres_version="PostgreSQL 16.16",
+        version_compatible=True,
+        is_superuser=True,
+        can_create_db=True,
+        can_create_role=True,
+        target_database_exists=False,
+        target_database_empty=True,
+        existing_public_relations=[],
+        existing_user_objects=[],
+        emptiness_audit_categories={},
+        emptiness_policy=rst.EMPTY_TARGET_DATABASE_POLICY,
+        existing_cluster_databases=["postgres"],
+        existing_custom_roles=[],
+        apply_globals=False,
+        create_target_db=True,
+        disposable_isolation_verified=True,
+        disposable_provenance_method="docker_container_and_network_inspect_plus_clean_cluster",
+        disposable_cluster_name=None,
+        disposable_container_summary=None,
+        verification_limits=[],
+        temp_workspace_root=str(temp_root),
+        temp_workspace_free_bytes=10_000_000,
+        required_min_free_bytes=0,
+        warnings=[],
+    )
+    with pytest.raises(rst.RestoreValidationError) as val_exc:
+        rst.validate_restored_database_equivalence(
+            target,
+            preflight=preflight,
+            source_snapshot=source_snap,
+            expected_tables=("processed_events",),
+            expected_alembic_revision="m5_001",
+        )
+    assert val_exc.value.category == "validation_mismatch"
