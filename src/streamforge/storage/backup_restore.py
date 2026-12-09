@@ -16,9 +16,10 @@ decryption or database restoration (M6.4.2+):
 
 from __future__ import annotations
 
+import argparse
 from contextlib import contextmanager
 import ctypes
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import errno
 import hashlib
@@ -33,6 +34,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -5307,3 +5309,428 @@ def validate_restored_database_equivalence(
             + "; ".join(final_result.differences)
         )
     return final_result
+
+
+# ---------------------------------------------------------------------------
+# M6.4.6 & M6.4.7 — End-to-End Orchestration, RTO Benchmarking & CLI
+# ---------------------------------------------------------------------------
+
+DEFAULT_PROPOSED_RTO_SECONDS: float = 300.0
+
+
+@dataclass(frozen=True)
+class RestoreBenchmarkMetrics:
+    """Measured stage timings separately reported from any proposed RTO threshold."""
+
+    backup_id: Optional[str]
+    rto_status: str
+    proposed_rto_seconds: Optional[float]
+    measured_within_proposed_rto: Optional[bool]
+    preflight_seconds: float
+    decrypt_and_verify_seconds: float
+    globals_restore_seconds: float
+    pg_restore_seconds: float
+    equivalence_validation_seconds: float
+    cleanup_seconds: float
+    measured_total_seconds: float
+    encrypted_bytes_total: int
+    plaintext_bytes_total: int
+    restored_tables: int
+    restored_rows: int
+    throughput_mib_per_sec: Optional[float]
+    jobs: int
+    pg_major: int
+    environment_note: str = "measured_in_current_execution_environment"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class RestoreExecutionResult:
+    """Full structured outcome of M6.4 end-to-end restoration and verification."""
+
+    status: str
+    failure_category: Optional[str]
+    error_message: Optional[str]
+    backup_id: Optional[str]
+    target_database: str
+    preflight: Optional[RestorePreflightReport]
+    globals_result: Optional[GlobalsRestoreResult]
+    database_result: Optional[DatabaseRestoreResult]
+    validation_result: Optional[EquivalenceValidationResult]
+    benchmark: RestoreBenchmarkMetrics
+    workspace_cleaned: bool
+    failed_target_db_cleaned: bool
+    secrets_redacted: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "failure_category": self.failure_category,
+            "error_message": self.error_message,
+            "backup_id": self.backup_id,
+            "target_database": self.target_database,
+            "preflight": self.preflight.to_dict() if self.preflight else None,
+            "globals_result": self.globals_result.to_dict() if self.globals_result else None,
+            "database_result": self.database_result.to_dict() if self.database_result else None,
+            "validation_result": self.validation_result.to_dict() if self.validation_result else None,
+            "benchmark": self.benchmark.to_dict(),
+            "workspace_cleaned": self.workspace_cleaned,
+            "failed_target_db_cleaned": self.failed_target_db_cleaned,
+            "secrets_redacted": self.secrets_redacted,
+        }
+
+
+def run_database_restore(
+    target: RestoreTargetConfig,
+    *,
+    backup_root: str | Path,
+    backup_id: Optional[str] = None,
+    keyring_file: Optional[str | Path] = None,
+    keyring: Optional[BackupKeyring] = None,
+    manifest_postgres_version: Optional[str] = None,
+    source_snapshot: Optional[RestoreEquivalenceSnapshot] = None,
+    expected_tables: Sequence[str] = (),
+    expected_alembic_revision: Optional[str] = None,
+    jobs: int = 1,
+    timeout_seconds: int = 1800,
+    proposed_rto_seconds: Optional[float] = DEFAULT_PROPOSED_RTO_SECONDS,
+    cleanup_failed_target_db: bool = True,
+    raise_on_error: bool = True,
+    check_sequences: bool = True,
+    check_permissions: bool = True,
+    container_inspect: Optional[Mapping[str, Any]] = None,
+    network_inspect_by_name: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    volume_inspect_by_name: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    volume_holders_by_name: Optional[Mapping[str, Sequence[tuple[str, str]]]] = None,
+    image_inspect_by_ref: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    environment_note: str = "measured_in_current_execution_environment",
+) -> RestoreExecutionResult:
+    """Orchestrate M6.4.1-M6.4.7 restore pipeline with mandatory cleanup and RTO timing."""
+    started_total = time.monotonic()
+    target.validate()
+    secrets_list = target.secrets_for_redaction()
+
+    preflight: Optional[RestorePreflightReport] = None
+    globals_res: Optional[GlobalsRestoreResult] = None
+    db_res: Optional[DatabaseRestoreResult] = None
+    val_res: Optional[EquivalenceValidationResult] = None
+
+    preflight_s = 0.0
+    decrypt_s = 0.0
+    globals_s = 0.0
+    pg_restore_s = 0.0
+    validation_s = 0.0
+    cleanup_s = 0.0
+
+    resolved_backup_id: Optional[str] = backup_id
+    encrypted_bytes = 0
+    plaintext_bytes = 0
+    pg_major = int(target.expected_pg_major)
+    workspace_dir_path: Optional[Path] = None
+    workspace_cleaned = True
+    failed_target_db_cleaned = False
+
+    def _build_benchmark(status: str) -> RestoreBenchmarkMetrics:
+        total_s = round(max(0.0, time.monotonic() - started_total), 4)
+        throughput: Optional[float] = None
+        if total_s > 0 and plaintext_bytes > 0:
+            throughput = round((plaintext_bytes / (1024.0 * 1024.0)) / total_s, 4)
+        within_rto: Optional[bool] = None
+        if status == "measured" and proposed_rto_seconds is not None:
+            within_rto = total_s <= float(proposed_rto_seconds)
+        return RestoreBenchmarkMetrics(
+            backup_id=resolved_backup_id,
+            rto_status=status,
+            proposed_rto_seconds=float(proposed_rto_seconds) if proposed_rto_seconds is not None else None,
+            measured_within_proposed_rto=within_rto,
+            preflight_seconds=round(preflight_s, 4),
+            decrypt_and_verify_seconds=round(decrypt_s, 4),
+            globals_restore_seconds=round(globals_s, 4),
+            pg_restore_seconds=round(pg_restore_s, 4),
+            equivalence_validation_seconds=round(validation_s, 4),
+            cleanup_seconds=round(cleanup_s, 4),
+            measured_total_seconds=total_s,
+            encrypted_bytes_total=int(encrypted_bytes),
+            plaintext_bytes_total=int(plaintext_bytes),
+            restored_tables=val_res.table_count if val_res else (db_res.restored_relation_count if db_res else 0),
+            restored_rows=val_res.total_rows if val_res else 0,
+            throughput_mib_per_sec=throughput,
+            jobs=int(jobs),
+            pg_major=pg_major,
+            environment_note=environment_note,
+        )
+
+    try:
+        t0 = time.monotonic()
+        preflight = preflight_restore_target(
+            target,
+            backup_root=backup_root,
+            manifest_postgres_version=manifest_postgres_version,
+            container_inspect=container_inspect,
+            network_inspect_by_name=network_inspect_by_name,
+            volume_inspect_by_name=volume_inspect_by_name,
+            volume_holders_by_name=volume_holders_by_name,
+            image_inspect_by_ref=image_inspect_by_ref,
+        )
+        preflight_s = time.monotonic() - t0
+        pg_major = preflight.server_major
+
+        dec_started = time.monotonic()
+        with isolated_restore_decryption_workspace(
+            backup_root=backup_root,
+            backup_id=backup_id,
+            temp_root=preflight.temp_workspace_root,
+            keyring_file=keyring_file,
+            keyring=keyring,
+            expected_pg_major=preflight.server_major,
+            min_free_bytes=target.min_free_bytes,
+            timeout_seconds=float(timeout_seconds),
+        ) as bundle:
+            decrypt_s = max(float(bundle.duration_seconds), time.monotonic() - dec_started)
+            workspace_dir_path = bundle.workspace_dir
+            resolved_backup_id = bundle.backup_id
+            encrypted_bytes = int(
+                bundle.database_dump.encrypted_size_bytes + bundle.globals_dump.encrypted_size_bytes
+            )
+            plaintext_bytes = int(
+                bundle.database_dump.plaintext_size_bytes + bundle.globals_dump.plaintext_size_bytes
+            )
+
+            if target.apply_globals:
+                tg0 = time.monotonic()
+                globals_res = restore_globals_to_cluster(
+                    target,
+                    preflight=preflight,
+                    globals_path=bundle.globals_dump.plaintext_path,
+                    timeout_seconds=timeout_seconds,
+                )
+                globals_s = time.monotonic() - tg0
+
+            tr0 = time.monotonic()
+            db_res = restore_database_archive(
+                target,
+                preflight=preflight,
+                dump_path=bundle.database_dump.plaintext_path,
+                jobs=jobs,
+                timeout_seconds=timeout_seconds,
+                cleanup_failed_target_db=cleanup_failed_target_db,
+            )
+            pg_restore_s = time.monotonic() - tr0
+
+            tv0 = time.monotonic()
+            try:
+                val_res = validate_restored_database_equivalence(
+                    target,
+                    preflight=preflight,
+                    source_snapshot=source_snapshot,
+                    expected_tables=expected_tables,
+                    expected_alembic_revision=expected_alembic_revision,
+                    check_sequences=check_sequences,
+                    check_permissions=check_permissions,
+                )
+            except Exception:
+                if cleanup_failed_target_db and db_res.database_created:
+                    _drop_disposable_target_database_on_abort(target, preflight=preflight)
+                    failed_target_db_cleaned = True
+                raise
+            finally:
+                validation_s = time.monotonic() - tv0
+
+        tc0 = time.monotonic()
+        if workspace_dir_path is not None:
+            workspace_cleaned = not workspace_dir_path.exists()
+        cleanup_s = time.monotonic() - tc0
+
+        return RestoreExecutionResult(
+            status="succeeded",
+            failure_category=None,
+            error_message=None,
+            backup_id=resolved_backup_id,
+            target_database=target.target_database,
+            preflight=preflight,
+            globals_result=globals_res,
+            database_result=db_res,
+            validation_result=val_res,
+            benchmark=_build_benchmark("measured"),
+            workspace_cleaned=workspace_cleaned,
+            failed_target_db_cleaned=failed_target_db_cleaned,
+            secrets_redacted=True,
+        )
+    except Exception as exc:
+        if workspace_dir_path is not None:
+            workspace_cleaned = not workspace_dir_path.exists()
+        if cleanup_failed_target_db and db_res is not None and db_res.database_created and preflight is not None:
+            failed_target_db_cleaned = True
+        if raise_on_error:
+            raise
+        taxonomy_entry = classify_restore_failure(exc)
+        safe_err = redact_restore_secrets(str(exc), extra_secrets=secrets_list)
+        return RestoreExecutionResult(
+            status="failed",
+            failure_category=taxonomy_entry.failure_category,
+            error_message=safe_err,
+            backup_id=resolved_backup_id,
+            target_database=target.target_database,
+            preflight=preflight,
+            globals_result=globals_res,
+            database_result=db_res,
+            validation_result=val_res,
+            benchmark=_build_benchmark("unmeasured"),
+            workspace_cleaned=workspace_cleaned,
+            failed_target_db_cleaned=failed_target_db_cleaned,
+            secrets_redacted=True,
+        )
+
+
+def _target_from_cli_args(args: argparse.Namespace) -> RestoreTargetConfig:
+    overrides: dict[str, Any] = {}
+    if getattr(args, "host", None):
+        overrides["host"] = args.host
+    if getattr(args, "port", None) is not None:
+        overrides["port"] = int(args.port)
+    if getattr(args, "target_db", None):
+        overrides["target_database"] = args.target_db
+    if getattr(args, "admin_user", None):
+        overrides["admin_user"] = args.admin_user
+    if getattr(args, "temp_root", None):
+        overrides["temp_root"] = Path(args.temp_root)
+    if getattr(args, "container_name", None):
+        overrides["disposable_container_name"] = args.container_name
+    if getattr(args, "apply_globals", False):
+        overrides["apply_globals"] = True
+    if getattr(args, "no_create_db", False):
+        overrides["create_target_db"] = False
+    if getattr(args, "allow_existing_empty_db", False):
+        overrides["allow_existing_empty_db"] = True
+    base = RestoreTargetConfig.from_env()
+    return replace(base, **overrides) if overrides else base
+
+
+def _build_restore_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m streamforge.storage.backup_restore",
+        description="StreamForge M6.4 PostgreSQL 16 encrypted backup restore CLI.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def _add_common_target_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--host", default=None, help="Disposable PostgreSQL target host.")
+        p.add_argument("--port", type=int, default=None, help="Disposable PostgreSQL target port.")
+        p.add_argument("--target-db", default=None, help="Target database name.")
+        p.add_argument("--admin-user", default=None, help="PostgreSQL role used for restore.")
+        p.add_argument("--temp-root", default=None, help="Isolated temporary decryption root.")
+        p.add_argument("--container-name", default=None, help="Approved disposable Docker container name.")
+        p.add_argument("--apply-globals", action="store_true", help="Replay filtered non-bootstrap roles from globals.sql.")
+        p.add_argument("--no-create-db", action="store_true", help="Require target database to already exist and be empty.")
+        p.add_argument("--allow-existing-empty-db", action="store_true", help="Allow restore into an audited empty DB.")
+        p.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+
+    p_pre = sub.add_parser("preflight", help="Run read-only safety, isolation, version, and emptiness preflight.")
+    p_pre.add_argument("--backup-root", default=None, help="Optional backup root for boundary validation.")
+    _add_common_target_flags(p_pre)
+
+    p_dec = sub.add_parser("decrypt-check", help="Authenticate, verify, decrypt in isolation, validate, and clean up.")
+    p_dec.add_argument("--backup-root", required=True, help="Backup root directory.")
+    p_dec.add_argument("--backup-id", default=None, help="Backup generation ID (defaults to latest).")
+    p_dec.add_argument("--keyring-file", default=None, help="Backup decryption keyring JSON file.")
+    p_dec.add_argument("--temp-root", default=None, help="Isolated temporary decryption root.")
+    p_dec.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+
+    p_res = sub.add_parser("restore", help="Execute full M6.4 encrypted backup restoration pipeline.")
+    p_res.add_argument("--backup-root", required=True, help="Backup root directory.")
+    p_res.add_argument("--backup-id", default=None, help="Backup generation ID (defaults to latest).")
+    p_res.add_argument("--keyring-file", default=None, help="Backup decryption keyring JSON file.")
+    p_res.add_argument("--jobs", type=int, default=1, help="Parallel pg_restore workers.")
+    p_res.add_argument("--timeout-seconds", type=int, default=1800, help="Per-phase timeout in seconds.")
+    p_res.add_argument("--expected-table", action="append", default=[], help="Expected restored table name (repeatable).")
+    p_res.add_argument("--expected-alembic-revision", default=None, help="Expected Alembic revision in restored DB.")
+    p_res.add_argument(
+        "--proposed-rto-seconds",
+        type=float,
+        default=DEFAULT_PROPOSED_RTO_SECONDS,
+        help="Proposed RTO threshold compared against measured total duration.",
+    )
+    _add_common_target_flags(p_res)
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI entrypoint returning structured taxonomy exit codes without leaking credentials."""
+    parser = _build_restore_cli_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    extra_secrets: list[str] = []
+
+    try:
+        if args.command == "preflight":
+            target = _target_from_cli_args(args)
+            extra_secrets = target.secrets_for_redaction()
+            report = preflight_restore_target(target, backup_root=args.backup_root)
+            print(redact_restore_secrets(json.dumps(report.to_dict(), indent=2), extra_secrets=extra_secrets))
+            return 0
+
+        if args.command == "decrypt-check":
+            temp_root = (
+                args.temp_root
+                or os.getenv("STREAMFORGE_RESTORE_TEMP_DIR")
+                or os.getenv("STREAMFORGE_RESTORE_TEMP_ROOT")
+            )
+            with isolated_restore_decryption_workspace(
+                backup_root=args.backup_root,
+                backup_id=args.backup_id,
+                temp_root=temp_root,
+                keyring_file=args.keyring_file,
+            ) as bundle:
+                ws_dir = bundle.workspace_dir
+                payload = {
+                    "status": "succeeded",
+                    "backup_id": bundle.backup_id,
+                    "key_id": bundle.manifest_key_id,
+                    "dump_plaintext_bytes": bundle.database_dump.plaintext_size_bytes,
+                    "globals_plaintext_bytes": bundle.globals_dump.plaintext_size_bytes,
+                    "decrypt_duration_seconds": bundle.duration_seconds,
+                    "workspace_cleaned": None,
+                }
+            payload["workspace_cleaned"] = not ws_dir.exists()
+            print(json.dumps(payload, indent=2))
+            return 0
+
+        if args.command == "restore":
+            target = _target_from_cli_args(args)
+            extra_secrets = target.secrets_for_redaction()
+            result = run_database_restore(
+                target,
+                backup_root=args.backup_root,
+                backup_id=args.backup_id,
+                keyring_file=args.keyring_file,
+                jobs=args.jobs,
+                timeout_seconds=args.timeout_seconds,
+                expected_tables=tuple(args.expected_table or ()),
+                expected_alembic_revision=args.expected_alembic_revision,
+                proposed_rto_seconds=args.proposed_rto_seconds,
+                raise_on_error=False,
+            )
+            print(redact_restore_secrets(json.dumps(result.to_dict(), indent=2), extra_secrets=extra_secrets))
+            if result.status == "succeeded":
+                return 0
+            entry = RESTORE_FAILURE_TAXONOMY.get(result.failure_category or "")
+            return entry.exit_code if entry is not None else 1
+
+        parser.error(f"Unsupported command: {args.command}")
+        return 2
+    except Exception as exc:
+        entry = classify_restore_failure(exc)
+        safe_msg = redact_restore_secrets(str(exc), extra_secrets=extra_secrets)
+        err_payload = {
+            "status": "failed",
+            "failure_category": entry.failure_category,
+            "error_message": safe_msg,
+        }
+        print(json.dumps(err_payload, indent=2), file=sys.stderr)
+        return entry.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

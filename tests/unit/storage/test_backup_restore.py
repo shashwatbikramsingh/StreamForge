@@ -2732,3 +2732,273 @@ def test_m645_capture_snapshot_and_detect_swapped_row_digest_acl_and_sequence_dr
             expected_alembic_revision="m5_001",
         )
     assert val_exc.value.category == "validation_mismatch"
+
+
+# ---------------------------------------------------------------------------
+# M6.4.6 & M6.4.7 — End-to-End Orchestration, Failure Cleanup & RTO CLI Tests
+# ---------------------------------------------------------------------------
+
+
+def test_m646_and_m647_end_to_end_orchestration_rto_benchmark_and_failure_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify full M6.4 orchestration: preflight -> decrypt -> globals -> pg_restore -> equivalence -> benchmark -> cleanup."""
+    keyring, keyring_path, _keys = _make_m642_keyring(tmp_path)
+    backup_root = tmp_path / "backups"
+    backup_root.mkdir()
+    gen = _create_m642_generation(
+        backup_root,
+        keyring=keyring,
+        tag="20261209T010000Z_m646",
+        created_dt=datetime(2026, 12, 9, 1, 0, 0, tzinfo=timezone.utc),
+        monkeypatch=monkeypatch,
+    )
+
+    temp_root = tmp_path / "restore_tmp"
+    temp_root.mkdir()
+    target = rst.RestoreTargetConfig(
+        host="127.0.0.1",
+        port=55432,
+        target_database="streamforge_restore_test",
+        admin_user="postgres",
+        password="DbRestoreSecret:99!",
+        temp_root=temp_root,
+        disposable_container_name="sf_m64_pg_test",
+        apply_globals=True,
+    )
+    c_meta, n_meta, _v_meta = _make_clean_container_env(
+        mounts=[],
+        tmpfs={"/var/lib/postgresql/data": "rw"},
+    )
+    monkeypatch.setattr(rst, "inspect_restore_tools", lambda *_a, **_k: _make_tools())
+    monkeypatch.setattr(rst, "_resolve_executable", lambda s: f"/usr/bin/{s}")
+
+    sql_events: list[str] = []
+
+    class _OrchCursor:
+        def __init__(self) -> None:
+            self._fetchall_data: list[Any] = []
+            self._fetchone_data: Any = None
+            self._stream_batches: list[list[Any]] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def execute(self, query, params=None):
+            q = str(query)
+            sql_events.append(q)
+            self._fetchall_data = []
+            self._fetchone_data = None
+            self._stream_batches = []
+            if "server_version_num" in q:
+                self._fetchone_data = ("PostgreSQL 16.16 on x86_64-pc-linux-musl", 160016, "", "")
+            elif "SELECT obj_kind, obj_name FROM" in q:
+                self._fetchall_data = []
+            elif "rolsuper, rolcreatedb, rolcreaterole, rolcanlogin" in q:
+                self._fetchone_data = (True, True, True, True)
+            elif "FROM pg_database" in q:
+                self._fetchall_data = [("postgres",)]
+            elif "FROM pg_roles" in q and "rolname = ANY" in q:
+                self._fetchall_data = [
+                    ("streamforge_backup",),
+                    ("streamforge_backup_reader",),
+                    ("streamforge_reader",),
+                    ("streamforge_writer",),
+                ]
+            elif "rolname NOT LIKE" in q:
+                self._fetchall_data = []
+            elif "FROM pg_stat_activity" in q:
+                self._fetchone_data = (0,)
+            elif "CREATE DATABASE" in q or "DROP DATABASE IF EXISTS" in q or "BEGIN TRANSACTION READ ONLY" in q:
+                return
+            elif "SELECT COUNT(*)" in q and "c.relkind IN ('r', 'p')" in q:
+                self._fetchone_data = (2,)
+            elif "FROM pg_namespace n" in q and "pg_get_userbyid" in q:
+                self._fetchall_data = [("public", "postgres")]
+            elif "FROM pg_extension e" in q:
+                self._fetchall_data = [("plpgsql", "pg_catalog", "1.0")]
+            elif "c.relacl::text[]" in q:
+                self._fetchall_data = [
+                    ("public", "processed_events", "postgres", ["postgres=arwdDxt/postgres"]),
+                    ("public", "alembic_version", "postgres", ["postgres=arwdDxt/postgres"]),
+                ]
+            elif "FROM pg_attribute a" in q and "format_type" in q:
+                self._fetchall_data = [
+                    ("public", "processed_events", "id", "bigint", True, None),
+                    ("public", "alembic_version", "version_num", "character varying(32)", True, None),
+                ]
+            elif "con.contype = 'p'" in q:
+                self._fetchall_data = [("public", "processed_events", "id", 1)]
+            elif "row_to_json(t)::text" in q and "processed_events" in q:
+                self._stream_batches = [[('{"id":1}',)], []]
+            elif "row_to_json(t)::text" in q and "alembic_version" in q:
+                self._stream_batches = [[('{"version_num":"m5_001"}',)], []]
+            elif "has_table_privilege" in q:
+                self._fetchone_data = (True, False, False, False)
+            elif "FROM pg_indexes" in q:
+                self._fetchall_data = [
+                    ("public", "processed_events", "idx_processed_events_ingested_at", "CREATE INDEX idx_processed_events_ingested_at ON public.processed_events USING btree (id)")
+                ]
+            elif "FROM pg_constraint con" in q:
+                self._fetchall_data = [("public", "processed_events", "processed_events_pkey", "p", "PRIMARY KEY (id)")]
+            elif "c.relkind = 'S'" in q:
+                self._fetchall_data = []
+            elif "FROM public.alembic_version" in q:
+                self._fetchall_data = [("m5_001",)]
+
+        def fetchall(self):
+            return self._fetchall_data
+
+        def fetchone(self):
+            return self._fetchone_data
+
+        def fetchmany(self, _n: int):
+            return self._stream_batches.pop(0) if self._stream_batches else []
+
+    class _OrchConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def cursor(self):
+            return _OrchCursor()
+
+        def rollback(self):
+            return None
+
+    monkeypatch.setattr(rst.psycopg, "connect", lambda **_kw: _OrchConn())
+    monkeypatch.setattr(
+        rst.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+
+    result = rst.run_database_restore(
+        target,
+        backup_root=backup_root,
+        backup_id=gen.backup_id,
+        keyring=keyring,
+        expected_tables=("processed_events", "alembic_version"),
+        expected_alembic_revision="m5_001",
+        jobs=2,
+        proposed_rto_seconds=300.0,
+        container_inspect=c_meta,
+        network_inspect_by_name=n_meta,
+        image_inspect_by_ref=_DEFAULT_IMAGE_INSPECT,
+        environment_note="unit_test_mocked_docker_and_pg16",
+    )
+
+    assert result.status == "succeeded"
+    assert result.workspace_cleaned is True
+    assert result.failed_target_db_cleaned is False
+    assert result.globals_result is not None
+    assert "streamforge_reader" in result.globals_result.roles_restored
+    assert result.database_result is not None
+    assert result.database_result.restored_relation_count == 2
+    assert result.validation_result is not None
+    assert result.validation_result.matched is True
+    assert result.benchmark.rto_status == "measured"
+    assert result.benchmark.proposed_rto_seconds == 300.0
+    assert result.benchmark.measured_within_proposed_rto is True
+    assert result.benchmark.measured_total_seconds >= 0.0
+    assert "DbRestoreSecret:99!" not in json.dumps(result.to_dict())
+    assert list(temp_root.iterdir()) == []
+
+    # Failure injection: validation mismatch triggers failed target DB cleanup & workspace scrub!
+    sql_events.clear()
+    fail_res = rst.run_database_restore(
+        target,
+        backup_root=backup_root,
+        backup_id=gen.backup_id,
+        keyring_file=keyring_path,
+        expected_tables=("nonexistent_table_after_corruption",),
+        raise_on_error=False,
+        container_inspect=c_meta,
+        network_inspect_by_name=n_meta,
+        image_inspect_by_ref=_DEFAULT_IMAGE_INSPECT,
+    )
+    assert fail_res.status == "failed"
+    assert fail_res.failure_category == "validation_mismatch"
+    assert fail_res.benchmark.rto_status == "unmeasured"
+    assert fail_res.workspace_cleaned is True
+    assert fail_res.failed_target_db_cleaned is True
+    assert any("DROP DATABASE IF EXISTS" in s for s in sql_events)
+    assert "DbRestoreSecret:99!" not in json.dumps(fail_res.to_dict())
+    assert list(temp_root.iterdir()) == []
+
+
+def test_m647_cli_decrypt_check_and_failure_exit_codes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CLI decrypt-check success and taxonomy exit codes on unsafe restore targets."""
+    keyring, keyring_path, _keys = _make_m642_keyring(tmp_path)
+    backup_root = tmp_path / "backups"
+    backup_root.mkdir()
+    gen = _create_m642_generation(
+        backup_root,
+        keyring=keyring,
+        tag="20261209T020000Z_cli",
+        created_dt=datetime(2026, 12, 9, 2, 0, 0, tzinfo=timezone.utc),
+        monkeypatch=monkeypatch,
+    )
+    temp_root = tmp_path / "cli_tmp"
+    temp_root.mkdir()
+
+    rc = rst.main(
+        [
+            "decrypt-check",
+            "--backup-root",
+            str(backup_root),
+            "--backup-id",
+            gen.backup_id,
+            "--keyring-file",
+            str(keyring_path),
+            "--temp-root",
+            str(temp_root),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out_json = json.loads(capsys.readouterr().out)
+    assert out_json["status"] == "succeeded"
+    assert out_json["workspace_cleaned"] is True
+    assert out_json["backup_id"] == gen.backup_id
+    assert list(temp_root.iterdir()) == []
+
+    # Protected production host/port in CLI 'restore' must fail closed with taxonomy exit code 2 without secret leaks!
+    monkeypatch.setenv("STREAMFORGE_RESTORE_DB_PASSWORD", "CliSecretValue!88")
+    monkeypatch.setenv("STREAMFORGE_RESTORE_TEMP_DIR", str(temp_root))
+    rc_bad = rst.main(
+        [
+            "restore",
+            "--backup-root",
+            str(backup_root),
+            "--backup-id",
+            gen.backup_id,
+            "--keyring-file",
+            str(keyring_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "5432",
+            "--target-db",
+            "streamforge",
+            "--container-name",
+            "streamforge-postgres",
+        ]
+    )
+    assert rc_bad == 2
+    captured = capsys.readouterr()
+    assert "CliSecretValue!88" not in captured.out
+    assert "CliSecretValue!88" not in captured.err
+    err_json = json.loads(captured.err)
+    assert err_json["status"] == "failed"
+    assert err_json["failure_category"] == "protected_target_violation"
