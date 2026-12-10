@@ -163,10 +163,39 @@ Full operational guides live in [`docs/operations/backups/`](../docs/operations/
 
 ---
 
-## 6. External References
+## 6. Database Restoration & Verification (M6.4)
+
+Day 16 (`M6.4`, implemented in [`src/streamforge/storage/backup_restore.py`](../src/streamforge/storage/backup_restore.py)) validates that encrypted Day 15 backups can be deterministically authenticated, decrypted, replayed into an isolated PostgreSQL 16 target, and verified for structural and content equivalence without endangering `streamforge_postgres_data`.
+
+### 6.1 Safety & Isolation Gates
+
+- **Mandatory Disposable Provenance (`disposable_isolation_required=True`):** Requires inspected Docker container metadata verifying `RestartPolicy.Name == "no"`, `AutoRemove == True`, `Internal == True` bridge networks with zero unverified peer containers, and ephemeral `tmpfs` (or verified container writable-layer) PGDATA storage. Pre-existing named/anonymous Docker volumes and production Compose host/ports (`streamforge-postgres:5432`) are rejected fail-closed.
+- **Comprehensive Target Emptiness Audit:** When targeting an existing empty DB, preflight rejects any non-system schemas, user relations/indexes, non-extension routines, custom types/domains, non-default extensions, `pg_cast` outside bootstrap baseline, `pg_subscription`, `pg_replication_origin`, replication slots, prepared transactions, custom tablespaces, and non-baseline `pg_shdescription` entries.
+- **Secure Decryption Workspace:** Verifies manifest HMAC-SHA256 and ciphertext SHA-256, resolves historical keys from the keyring, enforces configurable plaintext byte ceilings, establishes restrictive NTFS DACLs (Windows) or `0700`/`0600` POSIX modes, and performs mandatory symlink-safe cleanup on exit or error.
+
+### 6.2 Selective Globals, Custom Restore & Equivalence Validation
+
+- **Selective Cluster Globals (`M6.4.4`):** `parse_and_filter_globals_sql` strips bootstrap `postgres` role DDL and host-path tablespaces while keeping idempotent application/backup role creation (`streamforge_reader`, `streamforge_writer`, `streamforge_backup`, `streamforge_backup_reader`) and role memberships. Because `globals.sql` uses `--no-role-passwords`, passwords must be provisioned out-of-band after recovery.
+- **Archive Replay (`M6.4.3`):** Replays `database.dump` via `pg_restore --format=custom --exit-on-error --no-password` using an ephemeral `PGPASSFILE`, verifies restored table counts, and drops newly created disposable databases on abort or ignored-error warnings.
+- **Deterministic Equivalence Validation (`M6.4.5`):** `capture_database_equivalence_snapshot` and `compare_equivalence_snapshots` verify tables, ordered streaming `row_to_json` SHA-256 content digests (detecting altered/swapped rows with matching counts), columns, indexes, constraints, sequence states (`last_value`, `is_called`), ownership, ACLs, and `alembic_version`. Volatile MVCC/planner statistics remain documented under `NON_COMPARABLE_RESTORE_DIFFERENCES`.
+
+### 6.3 Restore CLI (`python -m streamforge.storage.backup_restore`) & RTO Reporting
+
+| Subcommand | Purpose & Key Flags |
+| --- | --- |
+| `preflight` | Read-only safety, Docker provenance, PG 16 version, and destination emptiness verification (`--backup-root`, `--host`, `--port`, `--target-db`, `--container-name`). |
+| `decrypt-check` | Authenticate manifest/ciphertext, stream-decrypt into isolated workspace, verify `PGDMP` header & `globals.sql` syntax, then confirm cleanup (`--backup-root`, `--backup-id`, `--keyring-file`, `--temp-root`, `--json`). |
+| `restore` | Run full M6.4 pipeline with phase timings, proposed vs. measured RTO telemetry (`--proposed-rto-seconds`, default `300.0`), and taxonomy exit codes (`--jobs`, `--expected-table`, `--expected-alembic-revision`, `--apply-globals`). |
+
+Full restore operator procedures live in [`docs/operations/backups/restore-runbook.md`](../docs/operations/backups/restore-runbook.md) and the full Day 16 record lives in [`DAY_16_M6_4.md`](../DAY_16_M6_4.md).
+
+---
+
+## 7. External References
 
 - PostgreSQL 16 Documentation: https://www.postgresql.org/docs/16/
 - Alembic Documentation: https://alembic.sqlalchemy.org/en/latest/
 - Day 14 PostgreSQL Lifecycle Audit: [DAY_14_AUDIT.md](../DAY_14_AUDIT.md)
 - Day 15 Backup Implementation Record: [DAY_15_M6_3.md](../DAY_15_M6_3.md)
-- Backup Operator Runbooks: [docs/operations/backups/README.md](../docs/operations/backups/README.md)
+- Day 16 Restore Engineering Record: [DAY_16_M6_4.md](../DAY_16_M6_4.md)
+- Backup & Restore Operator Runbooks: [docs/operations/backups/README.md](../docs/operations/backups/README.md)
