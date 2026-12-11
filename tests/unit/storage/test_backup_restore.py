@@ -3002,3 +3002,82 @@ def test_m647_cli_decrypt_check_and_failure_exit_codes(
     err_json = json.loads(captured.err)
     assert err_json["status"] == "failed"
     assert err_json["failure_category"] == "protected_target_violation"
+
+
+def test_m647_cli_preflight_redaction_and_json_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CLI 'preflight' outputs redacted JSON report with exit 0."""
+    backup_root = tmp_path / "backups"
+    backup_root.mkdir()
+    temp_root = tmp_path / "pf_tmp"
+    temp_root.mkdir()
+    monkeypatch.setenv("STREAMFORGE_RESTORE_DB_PASSWORD", "PreflightCliSecret!77")
+    monkeypatch.setenv("STREAMFORGE_RESTORE_TEMP_DIR", str(temp_root))
+
+    monkeypatch.setattr(
+        rst,
+        "preflight_restore_target",
+        lambda target, **_kw: rst.RestorePreflightReport(
+            target_host=target.host,
+            target_port=target.port,
+            target_database=target.target_database,
+            maintenance_database=target.maintenance_db,
+            admin_user=target.admin_user,
+            server_version="PostgreSQL 16.16",
+            server_major=16,
+            pg_restore_version="pg_restore (PostgreSQL) 16.16",
+            pg_restore_major=16,
+            psql_version="psql (PostgreSQL) 16.16",
+            psql_major=16,
+            manifest_postgres_version="PostgreSQL 16.16",
+            version_compatible=True,
+            is_superuser=True,
+            can_create_db=True,
+            can_create_role=True,
+            target_database_exists=False,
+            target_database_empty=True,
+            existing_public_relations=[],
+            existing_user_objects=[],
+            emptiness_audit_categories={},
+            emptiness_policy=rst.EMPTY_TARGET_DATABASE_POLICY,
+            existing_cluster_databases=["postgres"],
+            existing_custom_roles=[],
+            apply_globals=False,
+            create_target_db=True,
+            disposable_isolation_verified=True,
+            disposable_provenance_method="docker_container_and_network_inspect_plus_clean_cluster",
+            disposable_cluster_name=None,
+            disposable_container_summary=None,
+            verification_limits=[],
+            temp_workspace_root=str(temp_root),
+            temp_workspace_free_bytes=10_000_000,
+            required_min_free_bytes=0,
+            warnings=["contains leak check PreflightCliSecret!77"],
+        ),
+    )
+
+    rc = rst.main(
+        [
+            "preflight",
+            "--backup-root",
+            str(backup_root),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "55432",
+            "--target-db",
+            "streamforge_restore_test",
+            "--container-name",
+            "sf_m64_pg_test",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out_raw = capsys.readouterr().out
+    assert "PreflightCliSecret!77" not in out_raw
+    payload = json.loads(out_raw)
+    assert payload["target_database"] == "streamforge_restore_test"
+    assert payload["version_compatible"] is True

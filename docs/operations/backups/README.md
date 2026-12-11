@@ -8,7 +8,8 @@ Operational guides for deploying, running, verifying, pruning, and troubleshooti
 - **Linux Production & systemd Operations:** [linux-runbook.md](linux-runbook.md)
 - **Encryption Key Management & Recovery Preparation:** [key-management-and-recovery-prep.md](key-management-and-recovery-prep.md)
 - **Failure Troubleshooting, Corruption, Quarantine & Capacity:** [troubleshooting.md](troubleshooting.md)
-- **Architecture & Day 15 Milestone Record:** [DAY_15_M6_3.md](../../../DAY_15_M6_3.md) and [streamforge_docs/database.md](../../../streamforge_docs/database.md)
+- **Database Restore Operations & Recovery Runbook (`M6.4`):** [restore-runbook.md](restore-runbook.md)
+- **Architecture & Milestone Records:** [DAY_15_M6_3.md](../../../DAY_15_M6_3.md), [DAY_16_M6_4.md](../../../DAY_16_M6_4.md), and [streamforge_docs/database.md](../../../streamforge_docs/database.md)
 
 ---
 
